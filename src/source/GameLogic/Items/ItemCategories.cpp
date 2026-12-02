@@ -41,20 +41,9 @@ namespace GameLogic::Items
         return g_ItemDatabase.GetSlot(pItem->Type) == ItemSlot::Wings;
     }
 
-    // The capes of the second tier have their own formulas.
-    bool IsSecondTierWingExceptCape(const ITEM* pItem)
-    {
-        return HasWingTier(pItem, WingTier::Second) && !HasTag(pItem, ItemTag::Cape);
-    }
-
     bool IsSecondTierWing(const ITEM* pItem)
     {
         return HasWingTier(pItem, WingTier::Second);
-    }
-
-    bool IsThirdTierWing(const ITEM* pItem)
-    {
-        return HasWingTier(pItem, WingTier::Third);
     }
 
     bool IsSecondOrThirdTierWing(const ITEM* pItem)
@@ -327,6 +316,11 @@ namespace GameLogic::Items
         return HasTag(pItem, ItemTag::ThirdClassQuestItem);
     }
 
+    bool NeedsHeroStatusQuest(const ITEM* pItem)
+    {
+        return HasTag(pItem, ItemTag::NeedsHeroStatusQuest);
+    }
+
     bool IsDivineArchangelWeapon(const ITEM* pItem)
     {
         return HasTag(pItem, ItemTag::DivineArchangelWeapon);
@@ -480,9 +474,14 @@ namespace GameLogic::Items
 
         if (IsPandaOrSkeletonItem(pItem) || IsDemonOrSpiritOfGuardian(pItem))
         {
-            return pItem->bPeriodItem && pItem->bExpiredPeriod;
+            return IsExpiredRental(pItem);
         }
 
         return true;
+    }
+
+    bool IsExpiredRental(const ITEM* pItem)
+    {
+        return pItem != nullptr && pItem->bPeriodItem && pItem->bExpiredPeriod;
     }
 }

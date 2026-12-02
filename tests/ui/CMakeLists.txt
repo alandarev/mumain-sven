@@ -25,6 +25,14 @@ target_compile_definitions(map_name_tests PRIVATE
 mu_allow_gcc13_stringop_overflow(map_name_tests test_map_name.cpp)
 
 mu_add_test(
+    NAME held_item_update_tests
+    SOURCES
+        test_held_item_update.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS MuClient
+)
+
+mu_add_test(
     NAME cursed_temple_skill_tests
     SOURCES
         test_cursed_temple_skill.cpp
@@ -54,6 +62,15 @@ mu_add_test(
     SOURCES
         test_guard_guild_lists.cpp
         ${CMAKE_SOURCE_DIR}/src/source/UI/Combat/GuardGuildLists.cpp
+)
+
+mu_add_test(
+    NAME trade_worse_offers_tests
+    SOURCES
+        test_trade_worse_offers.cpp
+        test_additional_option_comparison.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/UI/Inventory/TradeWorseOffers.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Engine/Object/AdditionalOptionComparison.cpp
 )
 
 mu_add_test(
@@ -269,6 +286,14 @@ mu_add_test(
 )
 
 mu_add_test(
+    NAME dance_command_tests
+    SOURCES
+        test_dance_command.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS MuClient
+)
+
+mu_add_test(
     NAME rml_themed_view_tests
     SOURCES
         test_rml_themed_view.cpp
@@ -410,4 +435,12 @@ mu_add_test(
         test_rml_click_sounds.cpp
         ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
     LINK_LIBS MuClient mu_test_rml_layout_fixture
+)
+
+mu_add_test(
+    NAME npc_window_handler_tests
+    SOURCES
+        test_npc_window_handlers.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS MuClient
 )

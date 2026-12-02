@@ -37,10 +37,15 @@
 #include "GpuDevice.h"
 #include "GpuShaderFormats.h"
 #include "MuRenderer.h"
+#include "PresentedFrameStats.h"
 #include "QuadTopology.h"
 #include "RangeAllocator.h"
 #include "SdlGpuPixelFormat.h"
 #include "SdlGpuAmbientOcclusion.h"
+#include "SdlGpuUiModelAtlas.h"
+#include "UiModelAtlasLayout.h"
+#include "SdlGpuFinalPasses.h"
+#include "SdlGpuDepthState.h"
 #include "ShadowPassSelection.h"
 #include "SdlGpuSunShadowMap.h"
 #include "SdlGpuPostProcessing.h"
@@ -51,9 +56,12 @@
 #include "Core/Content/ContentStore.h"
 #include "Core/Utilities/FrameProfiler.h"
 #include "Core/Utilities/Log/MuLogger.h"
+#include "Render/Lighting/FinalSceneLighting.h"
 #include "Render/PostProcessing/BloomSource.h"
+#include "Render/PostProcessing/EdgeSmoothing.h"
+#include "Render/Renderer/FrameExtension.h"
+#include "Render/PostProcessing/RenderScale.h"
 #include "Render/PostProcessing/SceneBoundary.h"
-#include "Render/Lighting/SunShadow.h"
 #include "Render/Terrain/TerrainHeightGrid.h"
 #include "Render/Text/SdlTtfFontSet.h"
 #ifdef _EDITOR
@@ -127,15 +135,19 @@ struct SkinningVertexUniforms
     std::uint32_t textureCoordinates[4]{};
     float chromeParameters[4]{};
     float textureCoordinateParameters[4]{}; // offset u, v; chrome time term; normal map scale (0: none)
-    float eyePositionAndSpecular[4]{};
+    float eyePosition[4]{};                 // xyz; w unused
     // Enhanced lighting: rows of the affine transform from this draw's vertex space to world space.
     float vertexToWorldRows[3][4]{};
+    // Enhanced lighting: the draw's mu::SurfaceMaterial.
+    float surfaceMaterial[4]{};
 };
-static_assert(sizeof(SkinningVertexUniforms) == 256, "SkinningVertexUniforms must be 256 bytes");
-static_assert(offsetof(SkinningVertexUniforms, eyePositionAndSpecular) == 192,
-              "eyePositionAndSpecular must follow textureCoordinateParameters (HLSL cbuffer Skinning)");
+static_assert(sizeof(SkinningVertexUniforms) == 272, "SkinningVertexUniforms must be 272 bytes");
+static_assert(offsetof(SkinningVertexUniforms, eyePosition) == 192,
+              "eyePosition must follow textureCoordinateParameters (HLSL cbuffer Skinning)");
 static_assert(offsetof(SkinningVertexUniforms, vertexToWorldRows) == 208,
-              "vertexToWorldRows must follow eyePositionAndSpecular (HLSL cbuffer Skinning)");
+              "vertexToWorldRows must follow eyePosition (HLSL cbuffer Skinning)");
+static_assert(offsetof(SkinningVertexUniforms, surfaceMaterial) == 256,
+              "surfaceMaterial must follow vertexToWorldRows (HLSL cbuffer Skinning)");
 
 // Slot 1 (t1, s1 in space2): skinned_lit.frag's normal map, bound for every draw with that shader, or
 // world_lit.frag's ground shadow mask.
@@ -345,6 +357,40 @@ struct FramePixelDownload
     PixelChannelOrder channelOrder;
 };
 
+static double NowMs()
+{
+    return static_cast<double>(SDL_GetTicksNS()) / 1.0e6;
+}
+
+static void CountPresentedFrame()
+{
+    if (const auto report = Render::FrameStatsOfRenderer().Presented(NowMs()))
+    {
+        mu::log::Get("render")->info("PERF: presented fps={:.1f} low1={:.1f} frames={} skipped={} work_ms={:.2f}",
+                                     report->fps, report->lowFps, report->presented, report->skipped, report->workMs);
+    }
+}
+
+// Where frames may not wait, a readback's download stays here until a later frame finds its fence signaled.
+struct DeferredFramePixelDownload
+{
+    FramePixelDownload download;
+    SDL_GPUFence* fence;
+    Uint32 width;
+    Uint32 height;
+};
+static std::optional<DeferredFramePixelDownload> s_deferredReadback;
+
+static void ReleaseDeferredFrameReadback()
+{
+    if (s_deferredReadback && s_device)
+    {
+        SDL_ReleaseGPUFence(s_device, s_deferredReadback->fence);
+        SDL_ReleaseGPUTransferBuffer(s_device, s_deferredReadback->download.transferBuffer);
+    }
+    s_deferredReadback.reset();
+}
+
 static void ReleaseFrameReadbackTexture()
 {
     if (s_frameReadbackTexture && s_device)
@@ -360,6 +406,7 @@ static void FailPendingFrameReadback()
     {
         s_frameReadbackState.Fail();
     }
+    ReleaseDeferredFrameReadback();
     ReleaseFrameReadbackTexture();
 }
 
@@ -454,6 +501,56 @@ static void BlitTextureToSwapchain(SDL_GPUCommandBuffer* commandBuffer, SDL_GPUT
                               *channelOrder};
 }
 
+// Copies a finished download into the readback's result and releases the fence and the buffer. `finished` is false
+// when waiting for the fence failed.
+static void CompleteFramePixelDownload(const FramePixelDownload& download, SDL_GPUFence* fence, Uint32 width,
+                                       Uint32 height, bool finished)
+{
+    void* mapped = finished ? SDL_MapGPUTransferBuffer(s_device, download.transferBuffer, false) : nullptr;
+    if (finished && !mapped)
+    {
+        mu::log::Get("render")->warn("SDL_gpu -- frame readback map failed: {}", SDL_GetError());
+    }
+
+    FramePixels pixels;
+    bool converted = false;
+    if (mapped)
+    {
+        const auto* bytes = static_cast<const std::uint8_t*>(mapped);
+        converted = ConvertToTopDownRgb(std::span<const std::uint8_t>(bytes, download.byteCount), width, height,
+                                        download.rowPitch, download.channelOrder, false, pixels);
+        SDL_UnmapGPUTransferBuffer(s_device, download.transferBuffer);
+    }
+
+    SDL_ReleaseGPUFence(s_device, fence);
+    SDL_ReleaseGPUTransferBuffer(s_device, download.transferBuffer);
+
+    if (!converted)
+    {
+        if (mapped)
+        {
+            mu::log::Get("render")->warn("SDL_gpu -- frame readback pixel conversion failed");
+        }
+        s_frameReadbackState.Fail();
+        return;
+    }
+
+    s_frameReadbackState.Complete(std::move(pixels));
+}
+
+// Before a frame takes the swapchain texture: a browser backend's map still gives the page the thread, which loses
+// nothing here.
+static void ResolveDeferredFrameReadback()
+{
+    if (!s_deferredReadback || !SDL_QueryGPUFence(s_device, s_deferredReadback->fence))
+    {
+        return;
+    }
+    const DeferredFramePixelDownload deferred = *s_deferredReadback;
+    s_deferredReadback.reset();
+    CompleteFramePixelDownload(deferred.download, deferred.fence, deferred.width, deferred.height, true);
+}
+
 [[nodiscard]] static bool SubmitFramePixelDownload(SDL_GPUCommandBuffer* commandBuffer, SDL_GPUTexture* sourceTexture,
                                                    SDL_GPUTextureFormat format)
 {
@@ -477,42 +574,20 @@ static void BlitTextureToSwapchain(SDL_GPUCommandBuffer* commandBuffer, SDL_GPUT
         return true;
     }
 
+    if (!Render::TargetFramesMayWait())
+    {
+        // The readback stays pending; ResolveDeferredFrameReadback completes it.
+        s_deferredReadback = DeferredFramePixelDownload{*download, fence, s_swapW, s_swapH};
+        return true;
+    }
+
     SDL_GPUFence* fences[] = {fence};
     const bool waitSucceeded = SDL_WaitForGPUFences(s_device, true, fences, 1u);
     if (!waitSucceeded)
     {
         mu::log::Get("render")->warn("SDL_gpu -- frame readback fence wait failed: {}", SDL_GetError());
     }
-    void* mapped = waitSucceeded ? SDL_MapGPUTransferBuffer(s_device, download->transferBuffer, false) : nullptr;
-    if (waitSucceeded && !mapped)
-    {
-        mu::log::Get("render")->warn("SDL_gpu -- frame readback map failed: {}", SDL_GetError());
-    }
-
-    FramePixels pixels;
-    bool converted = false;
-    if (mapped)
-    {
-        const auto* bytes = static_cast<const std::uint8_t*>(mapped);
-        converted = ConvertToTopDownRgb(std::span<const std::uint8_t>(bytes, download->byteCount), s_swapW, s_swapH,
-                                        download->rowPitch, download->channelOrder, false, pixels);
-        SDL_UnmapGPUTransferBuffer(s_device, download->transferBuffer);
-    }
-
-    SDL_ReleaseGPUFence(s_device, fence);
-    SDL_ReleaseGPUTransferBuffer(s_device, download->transferBuffer);
-
-    if (!converted)
-    {
-        if (mapped)
-        {
-            mu::log::Get("render")->warn("SDL_gpu -- frame readback pixel conversion failed");
-        }
-        s_frameReadbackState.Fail();
-        return true;
-    }
-
-    s_frameReadbackState.Complete(std::move(pixels));
+    CompleteFramePixelDownload(*download, fence, s_swapW, s_swapH, waitSucceeded);
     return true;
 }
 
@@ -602,8 +677,36 @@ static mu::DynamicLightsUniform s_dynamicLightsUniform{};
 // (EndSceneGeometry) is replayed in separate scene, bloom and UI passes, see EndFrame.
 static mu::SdlGpuPostProcessing s_postProcessing;
 static bool s_postProcessingEnabled = false;
-static mu::PostProcessingLook s_postProcessingLook{};
+// The look values as last submitted, and those this frame was resolved and is drawn with (latched at
+// BeginFrame, so the frame's plan and its passes agree).
+static mu::PostProcessingLook s_requestedLook{};
+static mu::PostProcessingLook s_frameLook{};
 static mu::PostProcessingView s_postProcessingView = mu::PostProcessingView::Scene;
+// How this frame is drawn, decided at the end of BeginFrame (ResolveThisFrame) and read unchanged until
+// the next one: the settings above take effect from the frame after they change.
+static mu::FrameDescription s_frame;
+// What the description was last prepared for (the frame as drawn with every allocation succeeding), and
+// the capabilities whose resources failed to allocate for it (true: failed). A failure stands until that
+// frame or the sample count changes; a look strength that switches nothing on or off keeps it.
+struct PreparedFrame
+{
+    mu::FrameDescription wanted;
+    int sampleCount = 0;
+
+    friend bool operator==(const PreparedFrame&, const PreparedFrame&) = default;
+};
+static PreparedFrame s_preparedFor;
+static mu::FrameCapabilities s_unallocatable;
+// The passes between the composite and the UI: edge smoothing (FXAA), and FSR 1's upscale from the
+// render scale and sharpening. They take the post-processed path too, with a composite that changes
+// nothing when post-processing itself is off.
+static mu::SdlGpuFinalPasses s_finalPasses;
+static bool s_edgeSmoothingEnabled = false;
+static int s_renderScalePercent = Render::PostProcessing::MaxRenderScalePercent;
+static int s_sharpnessPercent = Render::PostProcessing::MinSharpnessPercent;
+// The size of the target the scene passes replay into, while it differs from the window's: the views
+// recorded for the window are scaled to it. Empty otherwise.
+static Render::PostProcessing::FrameSize s_replayTargetSize{};
 static Render::PostProcessing::SceneBoundary s_sceneBoundary;
 static int s_bloomExclusionDepth = 0;
 static int s_worldLitGeometryDepth = 0;
@@ -1135,6 +1238,8 @@ static bool s_sunShadowPass = false;
 // While the scene's solid draws are replayed depth-only into a single-sample depth (RenderSceneDepth).
 static bool s_sceneDepthPass = false;
 static glm::mat4 s_sunFromScene{1.0f};
+// While set, each replayed draw's matrix is moved by it (onto a UI model's atlas cell).
+static std::optional<glm::mat4> s_replayCellFromWindow;
 
 // What the sun shadow and scene depth passes read of a recorded draw.
 [[nodiscard]] static Render::ShadowPass::DrawTraits ShadowPassTraits(const RenderCmd& command)
@@ -1158,18 +1263,19 @@ static glm::mat4 s_sunFromScene{1.0f};
     return traits;
 }
 
-// A draw's vertex uniforms in the sun shadow pass: its own, with the sun's matrix.
-static void PushSunShadowVertexUniforms(const RenderCmd& command, bool skinned, Render::SdlGpuReplayState& state)
+// A draw's vertex uniforms with its matrix moved by `transform`: into the sun's view, or onto an atlas cell.
+static void PushMovedVertexUniforms(const RenderCmd& command, bool skinned, const glm::mat4& transform,
+                                    Render::SdlGpuReplayState& state)
 {
     if (skinned)
     {
         SkinningVertexUniforms uniforms = s_skinningUniforms[command.skinningIndex];
-        uniforms.mvp = s_sunFromScene * uniforms.mvp;
+        uniforms.mvp = transform * uniforms.mvp;
         PushReplayVertexUniforms(0, &uniforms, sizeof(uniforms), state);
         return;
     }
     VertexUniforms uniforms = command.vu;
-    uniforms.mvp = s_sunFromScene * uniforms.mvp;
+    uniforms.mvp = transform * uniforms.mvp;
     PushReplayVertexUniforms(0, &uniforms, sizeof(uniforms), state);
 }
 
@@ -1199,7 +1305,9 @@ static void ReplayDrawCommand(const RenderCmd& command, SDL_GPUGraphicsPipeline*
     }
 
     if (s_sunShadowPass)
-        PushSunShadowVertexUniforms(command, skinned, state);
+        PushMovedVertexUniforms(command, skinned, s_sunFromScene, state);
+    else if (s_replayCellFromWindow)
+        PushMovedVertexUniforms(command, skinned, *s_replayCellFromWindow, state);
     else if (skinned)
         PushReplayVertexUniforms(0, &s_skinningUniforms[command.skinningIndex], sizeof(SkinningVertexUniforms), state);
     else
@@ -1247,6 +1355,14 @@ static void ReplayDrawCommand(const RenderCmd& command, SDL_GPUGraphicsPipeline*
         coverage.fogEnabled =
             static_cast<std::uint32_t>(Render::ShadowPass::CoverageOf(ShadowPassTraits(command))) - 1u;
         PushReplayFragmentUniforms(coverage, state);
+    }
+    else if (const auto extensions = mu::FrameExtensions(); !extensions.empty())
+    {
+        FogUniform uniforms = command.fogUniform;
+        const mu::DrawParameters parameters =
+            mu::DrawParametersFor(s_frame, command.blendEnabled, command.blendMode, extensions);
+        std::copy(parameters.begin(), parameters.end(), uniforms.fogPadding);
+        PushReplayFragmentUniforms(uniforms, state);
     }
     else
         PushReplayFragmentUniforms(command.fogUniform, state);
@@ -1312,8 +1428,29 @@ static SDL_GPUShader* s_fragShaderBloomUp = nullptr;        // post_bloom_up.fra
 static SDL_GPUShader* s_fragShaderComposite = nullptr;      // post_composite.frag
 static SDL_GPUShader* s_fragShaderAmbientOcclusion = nullptr;     // post_ao.frag
 static SDL_GPUShader* s_fragShaderAmbientOcclusionBlur = nullptr; // post_ao_blur.frag
+static SDL_GPUShader* s_fragShaderFxaa = nullptr;                 // post_fxaa.frag
+static SDL_GPUShader* s_fragShaderFsrEasu = nullptr;              // post_fsr_easu.frag
+static SDL_GPUShader* s_fragShaderFsrRcas = nullptr;              // post_fsr_rcas.frag
+static SDL_GPUShader* s_fragShaderUiModelResolve = nullptr;       // ui_model_resolve.frag
+static SDL_GPUShader* s_fragShaderUiModelCoverage = nullptr;      // ui_model_coverage.frag
 // The scene's ambient occlusion (one sample only), and the scene's projection it reconstructs from.
 static mu::SdlGpuAmbientOcclusion s_ambientOcclusion;
+// The models drawn for the UI while the scene is HDR (FrameDescription::uiModelAtlas): each draws its
+// recorded commands into its cell of the atlas before the frame's passes, and the UI draws the cell's
+// tone-mapped copy where the model was recorded.
+static mu::SdlGpuUiModelAtlas s_uiModelAtlas;
+static Render::UiModelAtlas::Layout s_uiModelLayout;
+struct UiModelCell
+{
+    std::size_t startCmd = 0u;
+    std::size_t endCmd = 0u;
+    Render::UiModelAtlas::PixelRect bounds; // swapchain pixels
+    Render::UiModelAtlas::PixelRect cell;
+};
+static std::vector<UiModelCell> s_uiModelCells;
+static std::optional<UiModelCell> s_openUiModel;
+// The viewport the last recorded SetViewport command applies, in swapchain pixels.
+static SDL_GPUViewport s_recordedViewport{};
 static float s_sceneProjection[16]{};
 // Enhanced sun shadows (one sample): the shadow map's pipelines for 3D, skinned and glTF draws, and its
 // textures.
@@ -1351,9 +1488,21 @@ static bool s_alphaCoverageDrawLogged = false;
 static Render::Antialiasing::SupportedSampleCounts s_supportedSampleCounts{};
 static SDL_GPUTexture* s_multisampleColorTexture = nullptr;
 static SDL_GPUTextureCreateInfo s_multisampleColorInfo{};
-// The HDR scene's multisampled colour target (kHdrSceneFormat), while anti-aliasing is on.
-static SDL_GPUTexture* s_hdrMultisampleColorTexture = nullptr;
-static SDL_GPUTextureCreateInfo s_hdrMultisampleColorInfo{};
+// The scene's own multisampled colour target while anti-aliasing is on and the scene is not drawn
+// like the frame: HDR (kHdrSceneFormat), or at the render size.
+static SDL_GPUTexture* s_sceneMultisampleColorTexture = nullptr;
+static SDL_GPUTextureCreateInfo s_sceneMultisampleColorInfo{};
+// A depth target of its own size and sample count, created when either changes.
+struct SizedDepthTexture
+{
+    SDL_GPUTexture* texture = nullptr;
+    Render::PostProcessing::FrameSize size{};
+    SDL_GPUSampleCount sampleCount = SDL_GPU_SAMPLECOUNT_1;
+};
+// The scene's depth while it is drawn at the render size: with the frame's samples, and with one for
+// the ambient occlusion of a multisampled frame.
+static SizedDepthTexture s_scaledSceneDepth;
+static SizedDepthTexture s_scaledSingleSampleDepth;
 // The depth of a single-sample pass at the frame's size while the frame's own depth is multisampled.
 static SDL_GPUTexture* s_singleSampleDepthTexture = nullptr;
 static Uint32 s_singleSampleDepthW = 0u;
@@ -1381,6 +1530,8 @@ struct ReorderableDrawsMark
     std::size_t replayedCommands = 0u;
     std::size_t pendingCaptures = 0u;
     std::uint32_t captureTexture = 0u;
+    std::size_t uiModelCells = 0u;
+    bool uiModelOpen = false;
 };
 static ReorderableDrawsMark s_reorderableDraws;
 static std::size_t s_offscreenCaptureStart = 0u;
@@ -1399,6 +1550,9 @@ static Uint32 s_offscreenDepthH = 0u;
 // A render target's own depth buffer, sized to it. Several are captured every frame at
 // different sizes, which the shared one above would recreate for each.
 static std::unordered_map<std::uint32_t, SDL_GPUTexture*> s_renderTargetDepth;
+// Each render target's HDR view while the frame is HDR (s_frame.uiModelAtlas): its models draw there and are tone
+// mapped like the other UI models, then copied into the target's texture.
+static std::unordered_map<std::uint32_t, mu::SdlGpuUiModelView> s_renderTargetViews;
 // Drained at the start of the next frame: releasing an owned texture mid-frame sets
 // s_texturesInvalidated, which drops that whole frame's replay.
 static std::vector<std::uint32_t> s_pendingRenderTargetReleases;
@@ -1468,7 +1622,7 @@ static void ResolveFrameColorTarget()
     s_reconnectCaptureTexture = nullptr;
     s_frameReadbackFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
 
-    if (s_frameReadbackState.IsPending())
+    if (s_frameReadbackState.IsPending() && !s_deferredReadback)
     {
         s_frameReadbackFormat = SDL_GetGPUSwapchainTextureFormat(s_device, s_window);
         if (CreateFrameReadbackTexture(s_frameReadbackFormat))
@@ -1610,6 +1764,11 @@ static bool ReleaseOwnedTextureById(std::uint32_t id)
             SDL_ReleaseGPUTexture(s_device, depth->second);
         }
         s_renderTargetDepth.erase(depth);
+    }
+    if (const auto view = s_renderTargetViews.find(id); view != s_renderTargetViews.end())
+    {
+        view->second.Release();
+        s_renderTargetViews.erase(view);
     }
     s_texturesInvalidated = true;
     return true;
@@ -2151,6 +2310,7 @@ public:
             return;
         }
 
+        ReleaseDeferredFrameReadback();
         ReleaseFrameReadbackTexture();
         s_frameReadbackState.Reset();
 
@@ -2248,6 +2408,14 @@ public:
         ReleaseShaders();
         ReleaseGroundShadowMask();
         s_ambientOcclusion.Release();
+        s_uiModelAtlas.Release();
+        for (auto& [id, view] : s_renderTargetViews)
+        {
+            view.Release();
+        }
+        s_renderTargetViews.clear();
+        s_finalPasses.Release();
+        ReleaseScaledSceneDepths();
         s_postProcessing.Release();
 
         SDL_ReleaseWindowFromGPUDevice(s_device, s_window);
@@ -2294,6 +2462,8 @@ public:
 
         // Between frames: no draw has recorded a pipeline of the old sample count yet.
         ApplyPendingSampleCount();
+
+        ResolveDeferredFrameReadback();
 
         s_cmdBuf = SDL_AcquireGPUCommandBuffer(s_device);
         if (!s_cmdBuf)
@@ -2376,6 +2546,7 @@ public:
         s_dbgVertexUniformPushesThisFrame = 0u;
         s_dbgFragmentUniformPushesThisFrame = 0u;
         ++s_dbgFrameCount;
+        Render::FrameStatsOfRenderer().Begin(NowMs());
 
         s_swapW = 0u;
         s_swapH = 0u;
@@ -2405,6 +2576,7 @@ public:
         // where frames may not wait.
         if (!s_swapchainTexture)
         {
+            Render::FrameStatsOfRenderer().Skipped();
             // A requested readback stays pending for the next frame that renders;
             // its consumer decides how long to wait.
             SDL_CancelGPUCommandBuffer(s_cmdBuf);
@@ -2431,6 +2603,12 @@ public:
         CreateOrResizeMainColorTarget(s_swapW, s_swapH);
 
         ResolveFrameColorTarget();
+        s_frameLook = s_requestedLook;
+        s_frame = ResolveThisFrame();
+        s_uiModelLayout.Reset(s_uiModelAtlas.Size());
+        s_uiModelCells.clear();
+        s_openUiModel.reset();
+        s_recordedViewport = FullFrameView().viewport;
 
         // Deferred rendering: do NOT begin the render pass here.
         // Draw calls record RenderCmds into s_renderCmds during the frame.
@@ -2465,9 +2643,204 @@ public:
         return s_sampleCount != Render::Antialiasing::OffSampleCount;
     }
 
-    [[nodiscard]] static bool IsPostProcessingActive()
+    [[nodiscard]] static Render::PostProcessing::FrameSize WindowSize()
     {
-        return s_postProcessingEnabled && s_postProcessing.IsAvailable();
+        return {s_swapW, s_swapH};
+    }
+
+    // This frame's description from the settings as they stand and what the renderer can draw now (after
+    // BeginFrame applied the sample count and sized the frame's targets), with everything it draws with
+    // allocated. What fails to allocate is left out, and not tried again until the request changes.
+    [[nodiscard]] static mu::FrameDescription ResolveThisFrame()
+    {
+        mu::FrameRequest request;
+        request.postProcessing = s_postProcessingEnabled;
+        request.extensionNeedsHdrScene = mu::AnyNeedsHdrScene(mu::FrameExtensions());
+        request.view = s_postProcessingView;
+        request.edgeSmoothing = s_edgeSmoothingEnabled;
+        request.renderScalePercent = s_renderScalePercent;
+        request.sharpnessPercent = s_sharpnessPercent;
+        request.enhancedLighting = s_enhancedLightingEnabled;
+        request.look = s_frameLook;
+        request.sunShadowResolution = s_sunShadowMap.Requested() ? s_sunShadowMap.Resolution() : 0u;
+
+        const PreparedFrame preparing{mu::ResolveFrame(request, CurrentCapabilities({})), s_sampleCount};
+        if (!(preparing == s_preparedFor))
+        {
+            s_preparedFor = preparing;
+            s_unallocatable = {};
+        }
+        mu::FrameDescription frame;
+        do
+        {
+            frame = mu::ResolveFrame(request, CurrentCapabilities(s_unallocatable));
+        } while (!PrepareFrameResources(frame));
+        ReleaseUnusedFrameResources(frame);
+        return mu::WithRevision(frame, s_frame);
+    }
+
+    // What the renderer's pipelines can draw, less what `failed` marks as failed to allocate.
+    [[nodiscard]] static mu::FrameCapabilities CurrentCapabilities(const mu::FrameCapabilities& failed)
+    {
+        using Pass = mu::SdlGpuFinalPasses::Pass;
+        mu::FrameCapabilities capabilities;
+        capabilities.window = WindowSize();
+        capabilities.postProcessing = s_postProcessing.IsAvailable() && !failed.postProcessing;
+        capabilities.compositeToImage = s_postProcessing.CanCompositeToImage() && !failed.compositeToImage;
+        capabilities.edgeSmoothing = s_finalPasses.IsAvailable(Pass::EdgeSmoothing);
+        capabilities.upscale = s_finalPasses.IsAvailable(Pass::Upscale) && !failed.upscale;
+        capabilities.sharpen = s_finalPasses.IsAvailable(Pass::Sharpen);
+        capabilities.hdrScenePipelines = !s_hdrScenePipelines.empty() && !failed.hdrScenePipelines;
+        capabilities.enhancedLighting = s_enhancedLightingAvailable;
+        capabilities.bloom = !failed.bloom;
+        capabilities.ambientOcclusion = s_ambientOcclusion.IsAvailable() &&
+                                        (!IsMultisampled() || (s_sceneDepthPipelines[0] && s_sceneDepthPipelines[1])) &&
+                                        !failed.ambientOcclusion;
+        capabilities.sunShadows =
+            s_sunShadowMap.IsAvailable() && s_sunShadowPipelines[0] && s_sunShadowPipelines[1] && !failed.sunShadows;
+        capabilities.uiModelAtlas = s_uiModelAtlas.IsAvailable() && !failed.uiModelAtlas;
+        return capabilities;
+    }
+
+    // Allocates what `frame` draws with. False after marking in s_unallocatable the first capability
+    // whose resources could not be allocated: the frame is then resolved again without it.
+    [[nodiscard]] static bool PrepareFrameResources(const mu::FrameDescription& frame)
+    {
+        mu::FrameCapabilities& failed = s_unallocatable;
+        const auto unallocatable = [](bool& capability, const char* what)
+        {
+            capability = true;
+            mu::log::Get("render")->warn("SDL_gpu -- {} off until the settings or the window change", what);
+            return false;
+        };
+        if (!s_sunShadowMap.Prepare(frame.sunShadowResolution))
+        {
+            return unallocatable(failed.sunShadows, "sun shadows");
+        }
+        if (!frame.postProcessed)
+        {
+            return true;
+        }
+        const bool scaled = frame.sceneSize != frame.windowSize;
+        const SDL_GPUTextureFormat sceneFormat = frame.hdrScene ? kHdrSceneFormat : SDL_GPU_TEXTUREFORMAT_INVALID;
+        if (!s_postProcessing.EnsureTargets(TargetSize(frame.sceneSize), sceneFormat) || !PrepareSceneTargets(frame))
+        {
+            return frame.hdrScene ? unallocatable(failed.hdrScenePipelines, "the HDR scene")
+                   : scaled       ? unallocatable(failed.upscale, "the render scale")
+                                  : unallocatable(failed.postProcessing, "post-processing");
+        }
+        if (frame.bloomSource && !s_postProcessing.EnsureBloomTargets())
+        {
+            return unallocatable(failed.bloom, "bloom");
+        }
+        if (frame.ambientOcclusion &&
+            (!s_ambientOcclusion.EnsureTargets(TargetSize(frame.sceneSize)) || !PrepareSceneDepth(frame)))
+        {
+            return unallocatable(failed.ambientOcclusion, "ambient occlusion");
+        }
+        if (RunsFinalPasses(frame) &&
+            !s_finalPasses.PrepareImages(frame.finalPasses, frame.sceneSize, frame.windowSize))
+        {
+            return unallocatable(failed.compositeToImage, "edge smoothing, upscaling and sharpening");
+        }
+        if (frame.uiModelAtlas &&
+            !s_uiModelAtlas.Prepare(s_uiModelLayout.NextSize(),
+                                    mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1)))
+        {
+            return unallocatable(failed.uiModelAtlas, "the UI model atlas");
+        }
+        return true;
+    }
+
+    // The scene pass's own targets: its multisampled colour target unless the frame's serves, and its
+    // depth at the render size.
+    [[nodiscard]] static bool PrepareSceneTargets(const mu::FrameDescription& frame)
+    {
+        const bool scaled = frame.sceneSize != frame.windowSize;
+        if (IsMultisampled() && (frame.hdrScene || scaled))
+        {
+            const SDL_GPUTextureFormat format =
+                frame.hdrScene ? kHdrSceneFormat : SDL_GetGPUSwapchainTextureFormat(s_device, s_window);
+            if (!EnsureSceneMultisampleColorTexture(format, frame.sceneSize))
+            {
+                return false;
+            }
+        }
+        return !scaled || EnsureDepthTexture(s_scaledSceneDepth, frame.sceneSize,
+                                             mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1));
+    }
+
+    // The single-sample depth ambient occlusion reads, drawn again while the scene is multisampled.
+    [[nodiscard]] static bool PrepareSceneDepth(const mu::FrameDescription& frame)
+    {
+        if (!IsMultisampled())
+        {
+            return true;
+        }
+        return frame.sceneSize != frame.windowSize
+                   ? EnsureDepthTexture(s_scaledSingleSampleDepth, frame.sceneSize, SDL_GPU_SAMPLECOUNT_1) != nullptr
+                   : SingleSamplePassDepth() != nullptr;
+    }
+
+    // The final passes run in the scene view only; the diagnostic views show the composite.
+    [[nodiscard]] static bool RunsFinalPasses(const mu::FrameDescription& frame)
+    {
+        return frame.postProcessed && frame.finalPasses.Any() && frame.view == mu::PostProcessingView::Scene;
+    }
+
+    // Passes `frame` does not run free their targets.
+    static void ReleaseUnusedFrameResources(const mu::FrameDescription& frame)
+    {
+        if (!frame.ambientOcclusion)
+            s_ambientOcclusion.ReleaseTargets();
+        if (!frame.bloomSource)
+            s_postProcessing.ReleaseBloomTargets();
+        if (!RunsFinalPasses(frame))
+            s_finalPasses.ReleaseImages();
+        if (!frame.postProcessed || frame.sceneSize == frame.windowSize)
+            ReleaseScaledSceneDepths();
+        if (!frame.uiModelAtlas)
+        {
+            s_uiModelAtlas.ReleaseTargets();
+            for (auto& [id, view] : s_renderTargetViews)
+            {
+                view.Release();
+            }
+        }
+    }
+
+    [[nodiscard]] static mu::SdlGpuTargetSize TargetSize(Render::PostProcessing::FrameSize size)
+    {
+        return {size.width, size.height};
+    }
+
+    // The viewport and scissor the replay applies: as recorded, or scaled to a scene at the render size.
+    [[nodiscard]] static SDL_GPUViewport AppliedViewport(const SDL_GPUViewport& viewport)
+    {
+        if (s_replayTargetSize == Render::PostProcessing::FrameSize{})
+        {
+            return viewport;
+        }
+        const Render::PostProcessing::ViewRect scaled = Render::PostProcessing::ScaleViewRect(
+            {viewport.x, viewport.y, viewport.w, viewport.h}, WindowSize(), s_replayTargetSize);
+        return {scaled.x, scaled.y, scaled.width, scaled.height, viewport.min_depth, viewport.max_depth};
+    }
+
+    [[nodiscard]] static SDL_Rect AppliedScissor(const SDL_Rect& scissor)
+    {
+        if (s_replayTargetSize == Render::PostProcessing::FrameSize{})
+        {
+            return scissor;
+        }
+        const Render::PostProcessing::PixelRect scaled = Render::PostProcessing::ScalePixelRect(
+            {scissor.x, scissor.y, scissor.w, scissor.h}, WindowSize(), s_replayTargetSize);
+        return {scaled.x, scaled.y, scaled.width, scaled.height};
+    }
+
+    // The look this frame's composite applies: none of it while only edge smoothing is on.
+    [[nodiscard]] static mu::PostProcessingLook CompositedLook()
+    {
+        return Render::PostProcessing::CompositedLook(s_frame.compositeLook, s_frameLook);
     }
 
     // The pipeline a bloom source replays with into the bloom pass, or null for
@@ -2544,10 +2917,11 @@ public:
         // Track explicit state. Pipeline changes re-apply the active scissor because
         // SDL GPU backends may discard it while binding a new pipeline.
         Render::SdlGpuReplayState replayState;
+        SDL_Rect scissor = AppliedScissor(view.scissor);
         if (replayState.SelectViewport(view.viewport))
-            SDL_SetGPUViewport(s_renderPass, &view.viewport);
+            ApplyViewport(view.viewport);
         if (replayState.SelectScissor(view.scissor))
-            SDL_SetGPUScissor(s_renderPass, &view.scissor);
+            SDL_SetGPUScissor(s_renderPass, &scissor);
 
         const bool allCommands = selection == ReplaySelection::AllCommands;
         // The shadow map keeps its own viewport and scissor.
@@ -2580,15 +2954,16 @@ public:
             {
                 view.viewport = cmd.viewport;
                 if (replayState.SelectViewport(view.viewport))
-                    SDL_SetGPUViewport(s_renderPass, &view.viewport);
+                    ApplyViewport(view.viewport);
                 break;
             }
 
             case RenderCmdType::SetScissor:
             {
                 view.scissor = cmd.scissor;
+                scissor = AppliedScissor(view.scissor);
                 if (replayState.SelectScissor(view.scissor))
-                    SDL_SetGPUScissor(s_renderPass, &view.scissor);
+                    SDL_SetGPUScissor(s_renderPass, &scissor);
                 break;
             }
 
@@ -2602,7 +2977,7 @@ public:
                 SDL_GPUGraphicsPipeline* pipeline = GetReplayPipeline(cmd, selection);
                 if (pipeline)
                 {
-                    ReplayDrawCommand(cmd, pipeline, boneDataReady, view.scissor, replayState);
+                    ReplayDrawCommand(cmd, pipeline, boneDataReady, scissor, replayState);
                 }
                 break;
             }
@@ -2610,10 +2985,18 @@ public:
         }
     }
 
-    [[nodiscard]] static SDL_GPUDepthStencilTargetInfo MakeDepthTarget(SDL_GPULoadOp loadOp, SDL_GPUStoreOp storeOp)
+    static void ApplyViewport(const SDL_GPUViewport& viewport)
+    {
+        const SDL_GPUViewport applied = AppliedViewport(viewport);
+        SDL_SetGPUViewport(s_renderPass, &applied);
+    }
+
+    // A pass's depth target: the frame's own depth unless `texture` names another.
+    [[nodiscard]] static SDL_GPUDepthStencilTargetInfo MakeDepthTarget(SDL_GPULoadOp loadOp, SDL_GPUStoreOp storeOp,
+                                                                       SDL_GPUTexture* texture = s_depthTexture)
     {
         SDL_GPUDepthStencilTargetInfo depthTarget{};
-        depthTarget.texture = s_depthTexture;
+        depthTarget.texture = texture;
         depthTarget.clear_depth = 1.0f;
         depthTarget.load_op = loadOp;
         depthTarget.store_op = storeOp;
@@ -2644,7 +3027,7 @@ public:
     [[nodiscard]] static bool BeginReplayPass(const SDL_GPUColorTargetInfo& colorTarget,
                                               const SDL_GPUDepthStencilTargetInfo& depthTarget)
     {
-        s_renderPass = SDL_BeginGPURenderPass(s_cmdBuf, &colorTarget, 1, s_depthTexture ? &depthTarget : nullptr);
+        s_renderPass = SDL_BeginGPURenderPass(s_cmdBuf, &colorTarget, 1, depthTarget.texture ? &depthTarget : nullptr);
         if (!s_renderPass)
         {
             return false;
@@ -2674,10 +3057,10 @@ public:
         }
     }
 
-    // The ground shadow mask at the frame's size, recreated when that changed. Null when it fails.
-    [[nodiscard]] static SDL_GPUTexture* EnsureGroundShadowMask()
+    // The ground shadow mask at the scene's size, recreated when that changed. Null when it fails.
+    [[nodiscard]] static SDL_GPUTexture* EnsureGroundShadowMask(Render::PostProcessing::FrameSize size)
     {
-        if (s_groundShadowMask && s_groundShadowMaskW == s_swapW && s_groundShadowMaskH == s_swapH)
+        if (s_groundShadowMask && s_groundShadowMaskW == size.width && s_groundShadowMaskH == size.height)
         {
             return s_groundShadowMask;
         }
@@ -2685,8 +3068,8 @@ public:
         SDL_GPUTextureCreateInfo maskInfo{};
         maskInfo.type = SDL_GPU_TEXTURETYPE_2D;
         maskInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
-        maskInfo.width = s_swapW;
-        maskInfo.height = s_swapH;
+        maskInfo.width = size.width;
+        maskInfo.height = size.height;
         maskInfo.layer_count_or_depth = 1;
         maskInfo.num_levels = 1;
         maskInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -2694,12 +3077,12 @@ public:
         s_groundShadowMask = SDL_CreateGPUTexture(s_device, &maskInfo);
         if (!s_groundShadowMask)
         {
-            mu::log::Get("render")->error("SDL_gpu -- ground shadow mask creation failed ({}x{}): {}", s_swapW, s_swapH,
-                                          SDL_GetError());
+            mu::log::Get("render")->error("SDL_gpu -- ground shadow mask creation failed ({}x{}): {}", size.width,
+                                          size.height, SDL_GetError());
             return nullptr;
         }
-        s_groundShadowMaskW = s_swapW;
-        s_groundShadowMaskH = s_swapH;
+        s_groundShadowMaskW = size.width;
+        s_groundShadowMaskH = size.height;
         return s_groundShadowMask;
     }
 
@@ -2714,11 +3097,11 @@ public:
         s_groundShadowMaskH = 0u;
     }
 
-    // In a frame with world-lit ground, its shadows [0, end) into the ground shadow mask, after which
-    // the other passes leave them out.
-    static void RenderGroundShadowMask(std::size_t end, bool boneDataReady)
+    // In a frame with world-lit ground, its shadows [0, end) into the ground shadow mask of the scene's
+    // `size`, after which the other passes leave them out.
+    static void RenderGroundShadowMask(std::size_t end, bool boneDataReady, Render::PostProcessing::FrameSize size)
     {
-        if (!s_frameHasWorldLit || !s_groundShadowMaskPipelines[0][0] || !EnsureGroundShadowMask())
+        if (!s_frameHasWorldLit || !s_groundShadowMaskPipelines[0][0] || !EnsureGroundShadowMask(size))
         {
             return;
         }
@@ -2753,8 +3136,8 @@ public:
         return SDL_BeginGPURenderPass(s_cmdBuf, nullptr, 0, &target);
     }
 
-    // The frame's sun shadow map: the scene's solid draws [0, end) seen from the sun. Without a request
-    // (SetSceneLighting) the map is released and the lit shaders read the far 1x1 one.
+    // The frame's sun shadow map: the scene's solid draws [0, end) seen from the sun. Without one prepared
+    // for this frame and asked for by its scene lighting, the lit shaders read the far 1x1 one.
     // shortcut: every solid draw is drawn again each frame, the map's still parts too; cache them
     // apart from the characters if the pass shows up in the profile.
     static void RenderSunShadowMap(std::size_t end, bool boneDataReady)
@@ -2768,12 +3151,12 @@ public:
                 s_sunShadowMap.MarkFallbackCleared();
             }
         }
-        SDL_GPUTexture* const map = s_sunShadowMap.PrepareMap();
+        SDL_GPUTexture* const map = s_sunShadowMap.MapToDraw();
         if (!map || (s_renderPass = BeginDepthOnlyPass(map)) == nullptr)
         {
             return;
         }
-        const int texels = static_cast<int>(s_sunShadowMap.Resolution());
+        const int texels = static_cast<int>(s_frame.sunShadowResolution);
         const float size = static_cast<float>(texels);
         ReplayView view{{0.0f, 0.0f, size, size, 0.0f, 1.0f}, {0, 0, texels, texels}};
         s_sunShadowPass = true;
@@ -2789,10 +3172,13 @@ public:
     {
         if (!IsMultisampled())
         {
-            return s_depthTexture;
+            return ScenePassDepth();
         }
         FRAME_PROFILE(SceneDepth);
-        SDL_GPUTexture* const depth = SingleSamplePassDepth();
+        const bool scaled = s_frame.sceneSize != WindowSize();
+        SDL_GPUTexture* const depth =
+            scaled ? EnsureDepthTexture(s_scaledSingleSampleDepth, s_frame.sceneSize, SDL_GPU_SAMPLECOUNT_1)
+                   : SingleSamplePassDepth();
         if (!depth || !s_sceneDepthPipelines[0] || !s_sceneDepthPipelines[1] ||
             (s_renderPass = BeginDepthOnlyPass(depth)) == nullptr)
         {
@@ -2822,7 +3208,7 @@ public:
         const SDL_GPUDepthStencilTargetInfo depthTarget =
             MakeDepthTarget(SDL_GPU_LOADOP_CLEAR, IsMultisampled() ? SDL_GPU_STOREOP_DONT_CARE : SDL_GPU_STOREOP_STORE);
         RenderSunShadowMap(s_renderCmds.size(), boneDataReady);
-        RenderGroundShadowMask(s_renderCmds.size(), boneDataReady);
+        RenderGroundShadowMask(s_renderCmds.size(), boneDataReady, WindowSize());
         if (!BeginReplayPass(colorTarget, depthTarget))
         {
             return false;
@@ -2904,20 +3290,24 @@ public:
 
     // The scene's additive draws once more, into the bloom source, tested
     // against the scene depth; then the bloom chain.
-    static void RenderBloomSources(std::size_t sceneEnd, bool boneDataReady)
+    static void RenderBloomSources(std::size_t sceneEnd, bool boneDataReady, bool blur)
     {
         constexpr SDL_FColor noLight{0.0f, 0.0f, 0.0f, 0.0f};
         const SDL_GPUColorTargetInfo colorTarget = CycledTarget(mu::GetSdlGpuFrameColorTarget(
             {s_postProcessing.GetBloomSourceTexture(), SceneMultisampleTexture()}, noLight));
         // The UI pass tests against the same depth, so it is kept.
-        if (!BeginReplayPass(colorTarget, MakeDepthTarget(SDL_GPU_LOADOP_LOAD, SDL_GPU_STOREOP_STORE)))
+        if (!BeginReplayPass(colorTarget,
+                             MakeDepthTarget(SDL_GPU_LOADOP_LOAD, SDL_GPU_STOREOP_STORE, ScenePassDepth())))
         {
             return;
         }
         ReplayView view = FullFrameView();
         ReplayCommands(0u, sceneEnd, boneDataReady, ReplaySelection::BloomSources, view);
         EndReplayPass();
-        s_postProcessing.RenderBloom(s_cmdBuf, s_postProcessingLook.bloomLevelFalloff);
+        if (blur)
+            s_postProcessing.RenderBloom(s_cmdBuf, CompositedLook().bloomLevelFalloff);
+        else
+            s_postProcessing.MarkBloomSourceRendered();
     }
 
     // The multisampled colour target of the scene and bloom-source passes: the HDR one with the HDR
@@ -2928,7 +3318,72 @@ public:
         {
             return nullptr;
         }
-        return s_hdrScenePass ? s_hdrMultisampleColorTexture : s_multisampleColorTexture;
+        if (!s_hdrScenePass && s_frame.sceneSize == WindowSize())
+        {
+            return s_multisampleColorTexture;
+        }
+        const SDL_GPUTextureFormat format =
+            s_hdrScenePass ? kHdrSceneFormat : SDL_GetGPUSwapchainTextureFormat(s_device, s_window);
+        return EnsureSceneMultisampleColorTexture(format, s_frame.sceneSize) ? s_sceneMultisampleColorTexture : nullptr;
+    }
+
+    // The depth of the scene's passes: the frame's own, or its own at the render size.
+    [[nodiscard]] static SDL_GPUTexture* ScenePassDepth()
+    {
+        if (s_frame.sceneSize == WindowSize())
+        {
+            return s_depthTexture;
+        }
+        return EnsureDepthTexture(s_scaledSceneDepth, s_frame.sceneSize,
+                                  mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1));
+    }
+
+    // `depth` at `size` with `sampleCount` samples, recreated when either changed. Null when it fails.
+    [[nodiscard]] static SDL_GPUTexture*
+    EnsureDepthTexture(SizedDepthTexture& depth, Render::PostProcessing::FrameSize size, SDL_GPUSampleCount sampleCount)
+    {
+        if (depth.texture && depth.size == size && depth.sampleCount == sampleCount)
+        {
+            return depth.texture;
+        }
+        ReleaseDepthTexture(depth);
+        const auto info = mu::GetSdlGpuDepthTextureInfo(TargetSize(size), sampleCount);
+        depth.texture = info ? SDL_CreateGPUTexture(s_device, &*info) : nullptr;
+        if (!depth.texture)
+        {
+            mu::log::Get("render")->error("SDL_gpu -- scene depth creation failed ({}x{}): {}", size.width, size.height,
+                                          SDL_GetError());
+            return nullptr;
+        }
+        depth.size = size;
+        depth.sampleCount = sampleCount;
+        return depth.texture;
+    }
+
+    static void ReleaseDepthTexture(SizedDepthTexture& depth)
+    {
+        if (depth.texture)
+        {
+            SDL_ReleaseGPUTexture(s_device, depth.texture);
+        }
+        depth = {};
+    }
+
+    static void ReleaseScaledSceneDepths()
+    {
+        ReleaseDepthTexture(s_scaledSceneDepth);
+        ReleaseDepthTexture(s_scaledSingleSampleDepth);
+    }
+
+    // Validate both attachments before a scene pass can begin. A missing multisampled colour
+    // target must not silently pair a single-sample scene image with multisampled depth/pipelines.
+    [[nodiscard]] static bool PrepareSceneAttachments(SDL_GPUTexture*& color, SDL_GPUTexture*& depth)
+    {
+        s_hdrScenePass = s_frame.hdrScene;
+        color = SceneMultisampleTexture();
+        depth = ScenePassDepth();
+        s_hdrScenePass = false;
+        return (!IsMultisampled() || color) && depth;
     }
 
     // The scene into the scene texture, its bloom, then the processed scene and
@@ -2936,56 +3391,113 @@ public:
     [[nodiscard]] static bool ReplayPostProcessedFrame(SDL_GPUTexture* destination, std::size_t sceneEnd,
                                                        bool boneDataReady)
     {
+        SDL_GPUTexture* sceneMultisampled = nullptr;
+        SDL_GPUTexture* sceneDepthTarget = nullptr;
+        if (!PrepareSceneAttachments(sceneMultisampled, sceneDepthTarget))
+        {
+            // BeginFrame already prepared the window-sized attachments and pipelines. Replay
+            // every command there, with the original viewport/scissor and no processed scene.
+            return ReplayFrame(destination, boneDataReady);
+        }
         SDL_GPUTexture* const multisampled = IsMultisampled() ? s_multisampleColorTexture : nullptr;
         ReplayView view = FullFrameView();
+        const mu::PostProcessingLook look = CompositedLook();
         RenderSunShadowMap(sceneEnd, boneDataReady);
-        RenderGroundShadowMask(sceneEnd, boneDataReady);
-        const bool sceneView = s_postProcessingView == mu::PostProcessingView::Scene;
-        // The scene texture's format says whether this frame's scene is HDR (EnsureTargets).
-        s_hdrScenePass = s_postProcessing.IsHdrScene();
+        // The scene's passes draw at the render size, into targets of that size.
+        const bool scaled = s_frame.sceneSize != WindowSize();
+        s_replayTargetSize = scaled ? s_frame.sceneSize : Render::PostProcessing::FrameSize{};
+        RenderGroundShadowMask(sceneEnd, boneDataReady, s_frame.sceneSize);
+        const bool sceneView = s_frame.view == mu::PostProcessingView::Scene;
+        s_hdrScenePass = s_frame.hdrScene;
 
         // Its depth stays for the bloom and UI passes, which test against it as
         // the UI did when it shared the scene's pass.
-        const SDL_GPUColorTargetInfo sceneTarget = CycledTarget(mu::GetSdlGpuFrameColorTarget(
-            {s_postProcessing.GetSceneTexture(), SceneMultisampleTexture()}, s_clearColor));
-        if (!BeginReplayPass(sceneTarget, MakeDepthTarget(SDL_GPU_LOADOP_CLEAR, SDL_GPU_STOREOP_STORE)))
+        const SDL_GPUColorTargetInfo sceneTarget = CycledTarget(
+            mu::GetSdlGpuFrameColorTarget({s_postProcessing.GetSceneTexture(), sceneMultisampled}, s_clearColor));
+        if (!BeginReplayPass(sceneTarget,
+                             MakeDepthTarget(SDL_GPU_LOADOP_CLEAR, SDL_GPU_STOREOP_STORE, sceneDepthTarget)))
         {
             s_hdrScenePass = false;
+            s_replayTargetSize = {};
             return false;
         }
         ReplayCommands(0u, sceneEnd, boneDataReady, ReplaySelection::AllCommands, view);
         EndReplayPass();
 
-        if (s_postProcessingLook.bloomStrength > 0.0f && s_postProcessing.EnsureBloomTargets())
+        s_postProcessing.ForgetBloom();
+        if (s_frame.bloomSource)
         {
-            RenderBloomSources(sceneEnd, boneDataReady);
+            RenderBloomSources(sceneEnd, boneDataReady, s_frame.bloom);
         }
         s_hdrScenePass = false;
 
-        SDL_GPUTexture* const sceneDepth = s_postProcessingLook.ambientOcclusionStrength > 0.0f && sceneView
-                                               ? RenderSceneDepth(sceneEnd, boneDataReady)
-                                               : nullptr;
+        SDL_GPUTexture* const sceneDepth =
+            s_frame.ambientOcclusion ? RenderSceneDepth(sceneEnd, boneDataReady) : nullptr;
         SDL_GPUTexture* const ambientOcclusion =
-            sceneDepth ? s_ambientOcclusion.Render(s_cmdBuf, sceneDepth, {s_swapW, s_swapH}, s_sceneProjection,
-                                                   s_postProcessingLook.ambientOcclusionRadius)
+            sceneDepth ? s_ambientOcclusion.Render(s_cmdBuf, sceneDepth, TargetSize(s_frame.sceneSize),
+                                                   s_sceneProjection, look.ambientOcclusionRadius)
                        : nullptr;
+        s_replayTargetSize = {};
+        const bool finalPasses = RunsFinalPasses(s_frame) && RunFinalPasses(look, ambientOcclusion);
 
         // The composite covers every pixel: the target's old content is not loaded.
         // A diagnostic view without its image this frame leaves black instead.
         constexpr SDL_FColor black{0.0f, 0.0f, 0.0f, 1.0f};
         SDL_GPUColorTargetInfo uiTarget = mu::GetSdlGpuFrameColorTarget({destination, multisampled}, black);
-        if (s_postProcessingView == mu::PostProcessingView::Scene)
+        if (sceneView)
         {
             uiTarget.load_op = SDL_GPU_LOADOP_DONT_CARE;
         }
-        if (!BeginReplayPass(uiTarget, MakeDepthTarget(SDL_GPU_LOADOP_LOAD, SDL_GPU_STOREOP_DONT_CARE)))
+        // A scene drawn at the render size has its own depth: the UI then starts from a cleared one.
+        const SDL_GPULoadOp uiDepthLoad = scaled ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        if (!BeginReplayPass(uiTarget, MakeDepthTarget(uiDepthLoad, SDL_GPU_STOREOP_DONT_CARE)))
         {
             return false;
         }
-        s_postProcessing.DrawComposite(s_cmdBuf, s_renderPass, {s_swapW, s_swapH}, s_postProcessingLook,
-                                       s_postProcessingView, ambientOcclusion);
+        if (finalPasses)
+        {
+            s_finalPasses.DrawLast(s_cmdBuf, s_renderPass);
+        }
+        else
+        {
+            s_postProcessing.DrawComposite(s_cmdBuf, s_renderPass, TargetSize(WindowSize()), look, s_frame,
+                                           ambientOcclusion);
+        }
         ReplayCommands(sceneEnd, s_renderCmds.size(), boneDataReady, ReplaySelection::AllCommands, view);
         EndReplayPass();
+        return true;
+    }
+
+    // The composite into the image the first final pass reads, then all of them but the last, which
+    // draws in the UI pass. False when one could not run: the UI pass then composites itself.
+    [[nodiscard]] static bool RunFinalPasses(const mu::PostProcessingLook& look, SDL_GPUTexture* ambientOcclusion)
+    {
+        return CompositeToImage(look, ambientOcclusion) &&
+               s_finalPasses.RunAllButLast(s_cmdBuf, s_frame.finalPasses, s_frame.sceneSize, WindowSize(),
+                                           s_frame.sharpnessPercent);
+    }
+
+    [[nodiscard]] static bool CompositeToImage(const mu::PostProcessingLook& look, SDL_GPUTexture* ambientOcclusion)
+    {
+        SDL_GPUTexture* const image = s_finalPasses.EnsureCompositeImage(s_frame.sceneSize);
+        if (!image)
+        {
+            return false;
+        }
+        SDL_GPUColorTargetInfo target{};
+        target.texture = image;
+        target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        target.store_op = SDL_GPU_STOREOP_STORE;
+        // Not loaded: a fresh texture instead of waiting for the frame still reading it.
+        target.cycle = true;
+        SDL_GPURenderPass* const pass = SDL_BeginGPURenderPass(s_cmdBuf, &target, 1, nullptr);
+        if (!pass)
+        {
+            return false;
+        }
+        s_postProcessing.DrawComposite(s_cmdBuf, pass, TargetSize(s_frame.sceneSize), look, s_frame, ambientOcclusion,
+                                       mu::SdlGpuCompositeTarget::Image);
+        SDL_EndGPURenderPass(pass);
         return true;
     }
 
@@ -3321,6 +3833,7 @@ public:
         {
             FRAME_PROFILE(RendererOffscreen);
             ProcessPendingOffscreenCaptures(boneDataReady);
+            RenderUiModelAtlas(boneDataReady);
         }
 
         // ---------------------------------------------------------------
@@ -3332,7 +3845,7 @@ public:
         // target and replays every recorded command (multisampled and post-processed frames
         // have no partial pass to continue), so a late target needs nothing special.
         SDL_GPUTextureFormat frameReadbackFormat = s_frameReadbackFormat;
-        if (s_frameReadbackState.IsPending() && !s_frameReadbackTexture)
+        if (s_frameReadbackState.IsPending() && !s_frameReadbackTexture && !s_deferredReadback)
         {
             frameReadbackFormat = SDL_GetGPUSwapchainTextureFormat(s_device, s_window);
             if (!CreateFrameReadbackTexture(frameReadbackFormat))
@@ -3363,16 +3876,7 @@ public:
         s_renderReplayBeginTime = std::chrono::steady_clock::now();
         std::optional<FrameProfiler::Scope> replayScope(std::in_place, FrameProfiler::Pass::RendererReplay);
         const Render::PostProcessing::FrameSplit split =
-            s_sceneBoundary.Split(s_renderCmds.size(), IsPostProcessingActive());
-        // Passes that will not run this frame free their targets, whichever way the frame is drawn.
-        {
-            const bool scene = split.postProcessed && s_postProcessingView == mu::PostProcessingView::Scene;
-            if (!scene || s_postProcessingLook.ambientOcclusionStrength <= 0.0f)
-                s_ambientOcclusion.ReleaseTargets();
-            // The bloom views show the bloom too.
-            if (!split.postProcessed || s_postProcessingLook.bloomStrength <= 0.0f)
-                s_postProcessing.ReleaseBloomTargets();
-        }
+            s_sceneBoundary.Split(s_renderCmds.size(), s_frame.postProcessed);
         if (s_mainColorPassOpenedThisFrame && frameColorTexture == FrameColorTexture())
         {
             // FlushRenderCommands already drew part of this frame into its target with one
@@ -3380,8 +3884,7 @@ public:
             renderPassCompleted = ContinueFlushedFrame(frameColorTexture, boneDataReady);
         }
         else if (split.postProcessed &&
-                 s_postProcessing.EnsureTargets({s_swapW, s_swapH},
-                                                UsesHdrScene() ? kHdrSceneFormat : SDL_GPU_TEXTUREFORMAT_INVALID))
+                 s_postProcessing.EnsureTargets(TargetSize(s_frame.sceneSize), PostProcessedSceneFormat()))
         {
             renderPassCompleted = ReplayPostProcessedFrame(frameColorTexture, split.sceneEnd, boneDataReady);
         }
@@ -3578,6 +4081,7 @@ public:
         }
 
         s_swapchainTexture = nullptr;
+        CountPresentedFrame();
 
         ++s_submittedFrames;
         std::erase_if(s_deferredSkinnedMeshFrees,
@@ -3658,6 +4162,7 @@ public:
     void CancelFramePixels() override
     {
         s_frameReadbackState.Reset();
+        ReleaseDeferredFrameReadback();
         ReleaseFrameReadbackTexture();
     }
 
@@ -3686,6 +4191,7 @@ public:
         cmd.viewport.h = static_cast<float>(h) * scaleY;
         cmd.viewport.min_depth = 0.0f;
         cmd.viewport.max_depth = 1.0f;
+        s_recordedViewport = cmd.viewport;
         s_renderCmds.push_back(cmd);
     }
 
@@ -3709,6 +4215,7 @@ public:
         cmd.viewport.h = static_cast<float>(s_swapH);
         cmd.viewport.min_depth = 0.0f;
         cmd.viewport.max_depth = 1.0f;
+        s_recordedViewport = cmd.viewport;
         s_renderCmds.push_back(cmd);
     }
 
@@ -3743,6 +4250,7 @@ public:
         cmd.viewport.h = static_cast<float>(h) * yScale;
         cmd.viewport.min_depth = 0.0f;
         cmd.viewport.max_depth = 1.0f;
+        s_recordedViewport = cmd.viewport;
         s_renderCmds.push_back(cmd);
     }
 
@@ -3799,6 +4307,7 @@ public:
         cmd.viewport.h = static_cast<float>(s_swapH);
         cmd.viewport.min_depth = 0.0f;
         cmd.viewport.max_depth = 1.0f;
+        s_recordedViewport = cmd.viewport;
         s_renderCmds.push_back(cmd);
 
         RenderCmd scissorCmd{};
@@ -3961,8 +4470,8 @@ public:
 
     [[nodiscard]] std::size_t BeginReorderableDraws() override
     {
-        s_reorderableDraws = {s_renderCmds.size(), s_replayedCmdCount, s_pendingOffscreenCaptures.size(),
-                              s_offscreenCaptureTextureId};
+        s_reorderableDraws = {s_renderCmds.size(),         s_replayedCmdCount,    s_pendingOffscreenCaptures.size(),
+                              s_offscreenCaptureTextureId, s_uiModelCells.size(), s_openUiModel.has_value()};
         return s_renderCmds.size();
     }
 
@@ -3972,7 +4481,8 @@ public:
         if (!s_drawReorderingEnabled || mark != begun.firstCommand || mark >= s_renderCmds.size() ||
             begun.replayedCommands != s_replayedCmdCount ||
             begun.pendingCaptures != s_pendingOffscreenCaptures.size() ||
-            begun.captureTexture != s_offscreenCaptureTextureId)
+            begun.captureTexture != s_offscreenCaptureTextureId || begun.uiModelCells != s_uiModelCells.size() ||
+            begun.uiModelOpen != s_openUiModel.has_value())
         {
             return;
         }
@@ -4019,10 +4529,30 @@ public:
         return !enabled || s_postProcessing.IsAvailable();
     }
 
+    [[nodiscard]] bool SetEdgeSmoothing(bool enabled) override
+    {
+        s_edgeSmoothingEnabled = enabled;
+        return !enabled || !s_device || s_finalPasses.IsAvailable(mu::SdlGpuFinalPasses::Pass::EdgeSmoothing);
+    }
+
+    [[nodiscard]] bool SetRenderScale(int percent) override
+    {
+        s_renderScalePercent = Render::PostProcessing::ClampRenderScale(percent);
+        return s_renderScalePercent == Render::PostProcessing::MaxRenderScalePercent || !s_device ||
+               s_finalPasses.IsAvailable(mu::SdlGpuFinalPasses::Pass::Upscale);
+    }
+
+    [[nodiscard]] bool SetSharpness(int percent) override
+    {
+        s_sharpnessPercent = Render::PostProcessing::ClampSharpness(percent);
+        return s_sharpnessPercent == Render::PostProcessing::MinSharpnessPercent || !s_device ||
+               s_finalPasses.IsAvailable(mu::SdlGpuFinalPasses::Pass::Sharpen);
+    }
+
     void SetPostProcessingLook(const mu::PostProcessingLook& look) override
     {
-        s_postProcessingLook = look;
-        s_postProcessingLook.bloomStrength = std::max(look.bloomStrength, 0.0f);
+        s_requestedLook = look;
+        s_requestedLook.bloomStrength = std::max(look.bloomStrength, 0.0f);
     }
 
     void SetPostProcessingView(mu::PostProcessingView view) override
@@ -4512,12 +5042,67 @@ public:
             return;
         }
 
-        s_pendingOffscreenCaptures.push_back({s_offscreenCaptureStart, s_renderCmds.size(),
-                                              s_offscreenCaptureTextureId, s_offscreenCaptureWidth,
-                                              s_offscreenCaptureHeight});
+        s_pendingOffscreenCaptures.push_back({s_offscreenCaptureStart, s_renderCmds.size(), s_offscreenCaptureTextureId,
+                                              s_offscreenCaptureWidth, s_offscreenCaptureHeight});
         s_offscreenCaptureTextureId = 0u;
         s_offscreen2DProjection.reset();
         s_previousDrawCommands.fill(kNoDrawCommand);
+    }
+
+    [[nodiscard]] bool BeginUiModel(float left, float top, float width, float height) override
+    {
+        // The cell's transform takes the model as drawn across the whole window.
+        const SDL_GPUViewport window = FullFrameView().viewport;
+        if (!s_frameActive || !s_frame.uiModelAtlas || s_openUiModel || s_offscreenCaptureTextureId != 0u ||
+            s_cachedWinW <= 0 || s_cachedWinH <= 0 || s_recordedViewport.x != window.x ||
+            s_recordedViewport.y != window.y || s_recordedViewport.w != window.w || s_recordedViewport.h != window.h)
+        {
+            return false;
+        }
+        const float xScale = static_cast<float>(s_swapW) / static_cast<float>(s_cachedWinW);
+        const float yScale = static_cast<float>(s_swapH) / static_cast<float>(s_cachedWinH);
+        const Render::UiModelAtlas::PixelRect bounds =
+            Render::UiModelAtlas::ModelBounds(left * xScale, top * yScale, width * xScale, height * yScale);
+        const std::optional<Render::UiModelAtlas::PixelRect> cell = s_uiModelLayout.Place(bounds.width, bounds.height);
+        if (!cell)
+        {
+            static std::uint32_t s_loggedFullSize = 0u;
+            if (s_loggedFullSize != s_uiModelLayout.Size())
+            {
+                s_loggedFullSize = s_uiModelLayout.Size();
+                mu::log::Get("render")->info("SDL_gpu -- UI model atlas full at {0}x{0}: the rest draw directly",
+                                             s_loggedFullSize);
+            }
+            return false;
+        }
+        // Neither side may merge into the other: the model's draws go to the atlas, the rest to the frame.
+        s_previousDrawCommands.fill(kNoDrawCommand);
+        s_openUiModel = UiModelCell{s_renderCmds.size(), 0u, bounds, *cell};
+        return true;
+    }
+
+    void EndUiModel() override
+    {
+        if (!s_openUiModel)
+        {
+            return;
+        }
+        UiModelCell model = *s_openUiModel;
+        s_openUiModel.reset();
+        model.endCmd = s_renderCmds.size();
+        // The frame's passes skip the model's draws; its viewport and scissor commands still apply there.
+        // shortcut: a FlushRenderCommands before EndFrame would sample the atlas before it is drawn; nothing
+        // flushes mid-frame today.
+        for (std::size_t i = model.startCmd; i < model.endCmd; ++i)
+        {
+            if (IsDrawCommand(s_renderCmds[i].type))
+            {
+                s_renderCmds[i].consumedByOffscreenCapture = true;
+            }
+        }
+        s_previousDrawCommands.fill(kNoDrawCommand);
+        s_uiModelCells.push_back(model);
+        RecordUiModelQuad(model);
     }
 
     void SetOffscreen2DRect(float left, float top, float width, float height) override
@@ -5453,8 +6038,6 @@ public:
         fog.color[0] = m_fogUniform.fogColor[0];
         fog.color[1] = m_fogUniform.fogColor[1];
         fog.color[2] = m_fogUniform.fogColor[2];
-        s_sceneLightingUniform = PackSceneLightingUniform(lighting, fog);
-        s_sceneLightingUniform.lightingParameters[1] = s_terrainSunLight ? 1.0f : 0.0f;
         // The scene sets its lighting right after its camera, so the model-view is the view and the
         // projection the scene's.
         m_worldFromViewMatrix = glm::inverse(m_modelViewMatrix);
@@ -5468,20 +6051,15 @@ public:
         }
         if (lighting.sunShadowDarkness > 0.0f && SunShadowsAvailable())
         {
+            // Prepared when the next frame starts; this one draws with the map it started with, if any.
             s_sunShadowMap.Request(lighting.sunShadowResolution);
-            const Uint32 resolution = s_sunShadowMap.Resolution();
-            const glm::vec3 toSun(lighting.sunDirection[0], lighting.sunDirection[1], lighting.sunDirection[2]);
-            const Render::Lighting::SunShadowView sun = Render::Lighting::BuildSunShadowView(
-                toSun, viewProjection, lighting.groundLow, lighting.groundHigh, resolution);
-            s_sunFromScene = sun.sunFromScene;
-            std::memcpy(s_sceneLightingUniform.sunViewProjection, glm::value_ptr(sun.viewProjection),
-                        sizeof(s_sceneLightingUniform.sunViewProjection));
-            const float texel = 1.0f / static_cast<float>(resolution);
-            s_sceneLightingUniform.sunShadowParameters[0] = lighting.sunShadowDarkness;
-            s_sceneLightingUniform.sunShadowParameters[1] = lighting.sunShadowSoftness;
-            s_sceneLightingUniform.sunShadowParameters[2] = texel;
-            s_sceneLightingUniform.sunShadowParameters[3] = sun.box.size * texel;
         }
+        const Uint32 sunShadowResolution = s_sunShadowMap.Requested() ? s_frame.sunShadowResolution : 0u;
+        const Render::Lighting::FinalSceneLighting finalLighting =
+            Render::Lighting::FinalizeSceneLighting(lighting, fog, s_terrainSunLight != nullptr, viewProjection,
+                                                    sunShadowResolution, s_frame, mu::FrameExtensions());
+        s_sceneLightingUniform = finalLighting.uniform;
+        s_sunFromScene = finalLighting.sunFromScene;
     }
 
     [[nodiscard]] bool SunShadowsAvailable() const override
@@ -5530,7 +6108,12 @@ public:
 
     void SetDynamicLights(const DynamicLightsUniform& lights) override
     {
-        s_dynamicLightsUniform = lights;
+        s_dynamicLightsUniform = Render::Lighting::FinalizeDynamicLights(lights, s_frame, mu::FrameExtensions());
+    }
+
+    [[nodiscard]] const mu::FrameDescription& Frame() const override
+    {
+        return s_frame;
     }
 
     [[nodiscard]] bool SetEnhancedLighting(bool enabled) override
@@ -5763,10 +6346,12 @@ private:
         {
             BindNormalMap(cmd, skinningVu, parameters);
             const glm::vec4 eyePosition = glm::inverse(m_modelViewMatrix) * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
-            skinningVu.eyePositionAndSpecular[0] = eyePosition.x;
-            skinningVu.eyePositionAndSpecular[1] = eyePosition.y;
-            skinningVu.eyePositionAndSpecular[2] = eyePosition.z;
-            skinningVu.eyePositionAndSpecular[3] = parameters.specularStrength;
+            skinningVu.eyePosition[0] = eyePosition.x;
+            skinningVu.eyePosition[1] = eyePosition.y;
+            skinningVu.eyePosition[2] = eyePosition.z;
+            const mu::SurfaceMaterial material =
+                mu::SurfaceMaterialFor(s_frame, parameters.surface, mu::FrameExtensions());
+            std::copy(material.begin(), material.end(), skinningVu.surfaceMaterial);
             PackVertexToWorldRows(skinningVu);
         }
         if (shadow)
@@ -5896,7 +6481,7 @@ private:
 
     [[nodiscard]] static bool UsesEnhancedLighting()
     {
-        return s_enhancedLightingEnabled && s_enhancedLightingAvailable;
+        return s_frame.enhancedLighting;
     }
 
     [[nodiscard]] SDL_GPUGraphicsPipeline* GetActive3DPipeline() const
@@ -6068,6 +6653,39 @@ private:
     // Returns false if the primary shader (basic_textured.vert) cannot be loaded
     // (fatal for 2D rendering). Other shaders log warnings but are non-fatal.
     // -----------------------------------------------------------------------
+    static void LoadPostProcessingShaders(const auto& createShader)
+    {
+        // Post-processing — non-fatal: without them post-processing is unavailable.
+        // Bloom passes: source texture (t0) and BloomUniforms (b0); composite: scene, bloom and
+        // grading textures (t0-t2) and CompositeUniforms (b0).
+        s_vertShaderPostFullscreen =
+            createShader("post_fullscreen", "vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0, /*fatal=*/false);
+        s_fragShaderBloomDown =
+            createShader("post_bloom_down", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        s_fragShaderBloomUp =
+            createShader("post_bloom_up", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        // The composite also reads the ambient occlusion and the bloom source (t3, t4).
+        s_fragShaderComposite =
+            createShader("post_composite", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 0, 1, /*fatal=*/false);
+        // Ambient occlusion: the depth (t0), and for the blur the occlusion (t1); AmbientOcclusion (b0).
+        s_fragShaderAmbientOcclusion =
+            createShader("post_ao", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        s_fragShaderAmbientOcclusionBlur =
+            createShader("post_ao_blur", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 0, 1, /*fatal=*/false);
+        // Edge smoothing: the processed image (t0) and FxaaUniforms (b0).
+        s_fragShaderFxaa = createShader("post_fxaa", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        // FSR 1 upscale and sharpening: the image (t0) and EasuUniforms or RcasUniforms (b0).
+        s_fragShaderFsrEasu =
+            createShader("post_fsr_easu", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        s_fragShaderFsrRcas =
+            createShader("post_fsr_rcas", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        // The UI model atlas (t0) and UiModelUniforms (b0).
+        s_fragShaderUiModelResolve =
+            createShader("ui_model_resolve", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
+        s_fragShaderUiModelCoverage =
+            createShader("ui_model_coverage", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0, /*fatal=*/false);
+    }
+
     [[nodiscard]] static bool LoadShaders()
     {
         const Render::ShaderFormat& shaderFormat = *s_shaderFormat;
@@ -6202,23 +6820,7 @@ private:
         s_fragShaderSunDepth =
             createShader("sun_depth", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
 
-        // Post-processing — non-fatal: without them post-processing is unavailable.
-        // Bloom passes: source texture (t0) and BloomUniforms (b0); composite: scene, bloom and
-        // grading textures (t0-t2) and CompositeUniforms (b0).
-        s_vertShaderPostFullscreen =
-            createShader("post_fullscreen", "vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0, /*fatal=*/false);
-        s_fragShaderBloomDown =
-            createShader("post_bloom_down", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
-        s_fragShaderBloomUp =
-            createShader("post_bloom_up", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
-        // The composite also reads the ambient occlusion and the bloom source (t3, t4).
-        s_fragShaderComposite =
-            createShader("post_composite", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 0, 1, /*fatal=*/false);
-        // Ambient occlusion: the depth (t0), and for the blur the occlusion (t1); AmbientOcclusion (b0).
-        s_fragShaderAmbientOcclusion =
-            createShader("post_ao", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 1, /*fatal=*/false);
-        s_fragShaderAmbientOcclusionBlur =
-            createShader("post_ao_blur", "frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 0, 1, /*fatal=*/false);
+        LoadPostProcessingShaders(createShader);
 
         mu::log::Get("render")->info("SDL_gpu -- shaders loaded, format: {}", shaderFormat.extension);
         return true;
@@ -6288,7 +6890,8 @@ private:
         for (SDL_GPUShader** shader :
              {&s_vertShaderWorldLit, &s_fragShaderWorldLit, &s_fragShaderShadowMask, &s_vertShaderPostFullscreen,
               &s_fragShaderBloomDown, &s_fragShaderBloomUp, &s_fragShaderComposite, &s_fragShaderAmbientOcclusion,
-              &s_fragShaderAmbientOcclusionBlur, &s_fragShaderSunDepth})
+              &s_fragShaderAmbientOcclusionBlur, &s_fragShaderFxaa, &s_fragShaderFsrEasu, &s_fragShaderFsrRcas,
+              &s_fragShaderSunDepth, &s_fragShaderUiModelResolve, &s_fragShaderUiModelCoverage})
         {
             if (*shader)
             {
@@ -6468,22 +7071,6 @@ private:
         PipelineBuildDescription description;
         std::string error;
     };
-
-    // Every variant compares depth with LESS_OR_EQUAL, as the classic MU OpenGL client set
-    // glDepthFunc(GL_LEQUAL) at the start of each 3D scene (SetDepthFunc, which this backend
-    // doesn't propagate). Depth-read-only and 2D pipelines always did. Depth-writing ones need it
-    // for models drawn in several depth-writing passes over the same mesh, like the Bill of
-    // Balrog's textured body over its chrome body: with LESS the later pass lost every
-    // equal-depth fragment, so only the first pass showed.
-    [[nodiscard]] static SDL_GPUDepthStencilState MakeDepthStencilState(const PipelineBuildDescription& description)
-    {
-        SDL_GPUDepthStencilState depthState{};
-        depthState.enable_depth_test = description.depthTestEnabled;
-        depthState.enable_depth_write = description.depthWriteEnabled;
-        depthState.enable_stencil_test = false;
-        depthState.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-        return depthState;
-    }
 
     [[nodiscard]] static PipelineBuildResult BuildBlendPipeline(SDL_GPUColorTargetBlendState blendState,
                                                                 const PipelineBuildDescription& description)
@@ -6685,7 +7272,8 @@ private:
         pipelineInfo.vertex_input_state = vtxInputState;
         pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
         pipelineInfo.rasterizer_state = rasterState;
-        pipelineInfo.depth_stencil_state = MakeDepthStencilState(description);
+        pipelineInfo.depth_stencil_state =
+            Render::MakeDepthStencilState(description.depthTestEnabled, description.depthWriteEnabled);
         pipelineInfo.target_info = targetInfo;
         pipelineInfo.props = 0;
 
@@ -7217,48 +7805,57 @@ private:
     }
 
     // The HDR scene this frame: its pipelines, and with anti-aliasing its multisampled target.
-    [[nodiscard]] static bool UsesHdrScene()
+    // The scene texture's format for a post-processed frame: HDR with post-processing itself on (or a
+    // frame extension that needs it) and the HDR pipelines there; the frame's own (INVALID) when only
+    // edge smoothing takes the frame.
+    [[nodiscard]] static SDL_GPUTextureFormat PostProcessedSceneFormat()
     {
-        return !s_hdrScenePipelines.empty() && (!IsMultisampled() || EnsureHdrMultisampleColorTexture());
+        return s_frame.hdrScene ? kHdrSceneFormat : SDL_GPU_TEXTUREFORMAT_INVALID;
     }
 
-    [[nodiscard]] static bool EnsureHdrMultisampleColorTexture()
+    // The scene's own multisampled colour target in `format` at `size`, recreated when any of them or
+    // the sample count changed.
+    [[nodiscard]] static bool EnsureSceneMultisampleColorTexture(SDL_GPUTextureFormat format,
+                                                                 Render::PostProcessing::FrameSize size)
     {
         const SDL_GPUSampleCount sampleCount = mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1);
-        if (s_hdrMultisampleColorTexture && s_hdrMultisampleColorInfo.width == s_swapW &&
-            s_hdrMultisampleColorInfo.height == s_swapH && s_hdrMultisampleColorInfo.sample_count == sampleCount)
+        if (s_sceneMultisampleColorTexture && s_sceneMultisampleColorInfo.format == format &&
+            s_sceneMultisampleColorInfo.width == size.width && s_sceneMultisampleColorInfo.height == size.height &&
+            s_sceneMultisampleColorInfo.sample_count == sampleCount)
         {
             return true;
         }
-        ReleaseHdrMultisampleColorTexture();
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = kHdrSceneFormat;
+        info.format = format;
         info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        info.width = s_swapW;
-        info.height = s_swapH;
+        info.width = size.width;
+        info.height = size.height;
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         info.sample_count = sampleCount;
-        s_hdrMultisampleColorTexture = SDL_CreateGPUTexture(s_device, &info);
-        if (!s_hdrMultisampleColorTexture)
+        // Created before the old one is released: a failure keeps the target the frame falls back to.
+        SDL_GPUTexture* const texture = SDL_CreateGPUTexture(s_device, &info);
+        if (!texture)
         {
-            mu::log::Get("render")->error("SDL_gpu -- HDR multisampled colour target creation failed ({}x{}): {}",
-                                          s_swapW, s_swapH, SDL_GetError());
+            mu::log::Get("render")->error("SDL_gpu -- scene multisampled colour target creation failed ({}x{}): {}",
+                                          size.width, size.height, SDL_GetError());
             return false;
         }
-        s_hdrMultisampleColorInfo = info;
+        ReleaseSceneMultisampleColorTexture();
+        s_sceneMultisampleColorTexture = texture;
+        s_sceneMultisampleColorInfo = info;
         return true;
     }
 
-    static void ReleaseHdrMultisampleColorTexture()
+    static void ReleaseSceneMultisampleColorTexture()
     {
-        if (s_hdrMultisampleColorTexture)
+        if (s_sceneMultisampleColorTexture)
         {
-            SDL_ReleaseGPUTexture(s_device, s_hdrMultisampleColorTexture);
-            s_hdrMultisampleColorTexture = nullptr;
+            SDL_ReleaseGPUTexture(s_device, s_sceneMultisampleColorTexture);
+            s_sceneMultisampleColorTexture = nullptr;
         }
-        s_hdrMultisampleColorInfo = {};
+        s_sceneMultisampleColorInfo = {};
     }
 
     // Every pipeline slot CreatePipelines() fills, in one fixed order.
@@ -7361,6 +7958,11 @@ private:
         s_singleSamplePipelines.clear();
     }
 
+    [[nodiscard]] static const char* AvailableText(bool available)
+    {
+        return available ? "available" : "unavailable";
+    }
+
     // Optional: without them every frame stays unprocessed.
     static void CreatePostProcessingPipelines()
     {
@@ -7373,6 +7975,18 @@ private:
                                      s_sampleCount);
         (void)s_ambientOcclusion.CreatePipelines(
             s_device, {s_vertShaderPostFullscreen, s_fragShaderAmbientOcclusion, s_fragShaderAmbientOcclusionBlur});
+        (void)s_uiModelAtlas.CreatePipeline(s_device, s_vertShaderPostFullscreen, s_fragShaderUiModelResolve,
+                                            s_fragShaderUiModelCoverage,
+                                            mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1));
+        s_finalPasses.CreatePipelines(
+            s_device, {s_vertShaderPostFullscreen, s_fragShaderFxaa, s_fragShaderFsrEasu, s_fragShaderFsrRcas},
+            SDL_GetGPUSwapchainTextureFormat(s_device, s_window),
+            mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1));
+        using Pass = mu::SdlGpuFinalPasses::Pass;
+        mu::log::Get("render")->info("SDL_gpu -- edge smoothing {}, upscale {}, sharpening {}",
+                                     AvailableText(s_finalPasses.IsAvailable(Pass::EdgeSmoothing)),
+                                     AvailableText(s_finalPasses.IsAvailable(Pass::Upscale)),
+                                     AvailableText(s_finalPasses.IsAvailable(Pass::Sharpen)));
     }
 
     // The pipelines replaying solid draws into the sun shadow map, with its comparison sampler and far
@@ -7567,7 +8181,7 @@ private:
         }
         s_multisampleColorInfo = {};
         ReleaseSingleSampleDepthTexture();
-        ReleaseHdrMultisampleColorTexture();
+        ReleaseSceneMultisampleColorTexture();
     }
 
     // The multisampled colour target for this frame's swapchain format, size
@@ -7739,6 +8353,164 @@ private:
         return true;
     }
 
+    // Draws this frame's UI models into their atlas cells with the HDR scene's pipelines, then tone maps
+    // the atlas into the copy their quads sample.
+    static void RenderUiModelAtlas(bool boneDataReady)
+    {
+        if (s_uiModelCells.empty())
+        {
+            return;
+        }
+        s_renderPass = s_uiModelAtlas.Atlas().BeginDraw(s_cmdBuf);
+        if (!s_renderPass)
+        {
+            mu::log::Get("render")->warn("SDL_gpu -- UI model atlas pass failed: {}", SDL_GetError());
+            return;
+        }
+        PushSceneLightingUniforms();
+        BindLitSamplers();
+        s_hdrScenePass = true;
+        Render::SdlGpuReplayState replayState;
+        for (const UiModelCell& model : s_uiModelCells)
+        {
+            s_replayCellFromWindow =
+                Render::UiModelAtlas::CellFromWindow(s_swapW, s_swapH, model.bounds, model.cell, s_uiModelAtlas.Size());
+            const SDL_Rect scissor{model.cell.x, model.cell.y, static_cast<int>(model.cell.width),
+                                   static_cast<int>(model.cell.height)};
+            if (replayState.SelectScissor(scissor))
+                SDL_SetGPUScissor(s_renderPass, &scissor);
+            for (std::size_t i = model.startCmd; i < model.endCmd; ++i)
+            {
+                const RenderCmd& cmd = s_renderCmds[i];
+                if (IsDrawCommand(cmd.type))
+                {
+                    ReplayDrawCommand(cmd, cmd.pipeline, boneDataReady, scissor, replayState);
+                }
+            }
+        }
+        s_replayCellFromWindow.reset();
+        s_hdrScenePass = false;
+        s_uiModelAtlas.MarkCoverage(s_renderPass, s_uiModelAtlas.Atlas());
+        SDL_EndGPURenderPass(s_renderPass);
+        s_renderPass = nullptr;
+
+        if (!s_uiModelAtlas.ToneMap(s_cmdBuf, s_uiModelAtlas.Atlas(), UiModelResolveUniform()))
+        {
+            mu::log::Get("render")->warn("SDL_gpu -- UI model tone map pass failed: {}", SDL_GetError());
+        }
+    }
+
+    // The tone map of the models drawn for the UI: the scene's, without bloom or grading.
+    [[nodiscard]] static mu::SdlGpuUiModelResolveUniform UiModelResolveUniform()
+    {
+        mu::SdlGpuUiModelResolveUniform uniform;
+        uniform.toneMapKnee = mu::HdrToneMapKnee;
+        const mu::ToneMapParameters toneMap = mu::ToneMapParametersFor(s_frame, mu::FrameExtensions());
+        std::copy(toneMap.begin(), toneMap.end(), uniform.toneMapParameters);
+        return uniform;
+    }
+
+    // A render target's capture drawn as the other UI models are: into its own HDR view with the scene's HDR
+    // pipelines, tone mapped, then copied into the target's texture. False when any step cannot run, before
+    // the target was written: the caller then draws the capture directly.
+    [[nodiscard]] static bool ReplayRenderTargetThroughView(const PendingOffscreenCapture& capture,
+                                                            SDL_GPUTexture* target, bool boneDataReady)
+    {
+        mu::SdlGpuUiModelView& view = s_renderTargetViews[capture.textureId];
+        const SDL_GPUSampleCount samples = mu::GetSdlGpuSampleCount(s_sampleCount).value_or(SDL_GPU_SAMPLECOUNT_1);
+        if (!s_uiModelAtlas.PrepareView(view, capture.width, capture.height, samples))
+        {
+            return false;
+        }
+        s_renderPass = view.BeginDraw(s_cmdBuf);
+        if (!s_renderPass)
+        {
+            return false;
+        }
+        const SDL_Rect scissor{0, 0, static_cast<int>(capture.width), static_cast<int>(capture.height)};
+        SDL_SetGPUScissor(s_renderPass, &scissor);
+        PushSceneLightingUniforms();
+        BindLitSamplers();
+        s_hdrScenePass = true;
+        Render::SdlGpuReplayState replayState;
+        for (std::size_t i = capture.startCmd; i < capture.endCmd && i < s_renderCmds.size(); ++i)
+        {
+            const RenderCmd& cmd = s_renderCmds[i];
+            if (IsDrawCommand(cmd.type))
+            {
+                ReplayDrawCommand(cmd, cmd.pipeline, boneDataReady, scissor, replayState);
+            }
+        }
+        s_hdrScenePass = false;
+        s_uiModelAtlas.MarkCoverage(s_renderPass, view);
+        SDL_EndGPURenderPass(s_renderPass);
+        s_renderPass = nullptr;
+        if (!s_uiModelAtlas.ToneMap(s_cmdBuf, view, UiModelResolveUniform()))
+        {
+            return false;
+        }
+        SDL_GPUBlitInfo blit{};
+        blit.source.texture = view.Display();
+        blit.source.w = capture.width;
+        blit.source.h = capture.height;
+        blit.destination.texture = target;
+        blit.destination.w = capture.width;
+        blit.destination.h = capture.height;
+        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        blit.filter = SDL_GPU_FILTER_NEAREST;
+        SDL_BlitGPUTexture(s_cmdBuf, &blit);
+        return true;
+    }
+
+    // The UI's quad for a model drawn into the atlas: its cell's tone-mapped copy over the model's
+    // bounds, premultiplied (Mixed), where the model was recorded.
+    void RecordUiModelQuad(const UiModelCell& model)
+    {
+        SDL_GPUGraphicsPipeline* const pipeline = s_pipelines2DDepthOff[static_cast<int>(BlendMode::Mixed)];
+        SDL_GPUTexture* const display = s_uiModelAtlas.Atlas().Display();
+        if (!pipeline || !display)
+        {
+            return;
+        }
+        // 2D vertices are window pixels with y up from the bottom edge; the bounds are swapchain pixels.
+        const float xScale = static_cast<float>(s_cachedWinW) / static_cast<float>(s_swapW);
+        const float yScale = static_cast<float>(s_cachedWinH) / static_cast<float>(s_swapH);
+        const float left = static_cast<float>(model.bounds.x) * xScale;
+        const float right = static_cast<float>(model.bounds.x + static_cast<int>(model.bounds.width)) * xScale;
+        const float top = static_cast<float>(s_cachedWinH) - static_cast<float>(model.bounds.y) * yScale;
+        const float bottom = static_cast<float>(s_cachedWinH) -
+                             static_cast<float>(model.bounds.y + static_cast<int>(model.bounds.height)) * yScale;
+        const float size = static_cast<float>(s_uiModelAtlas.Size());
+        const float u0 = static_cast<float>(model.cell.x) / size;
+        const float u1 = static_cast<float>(model.cell.x + static_cast<int>(model.cell.width)) / size;
+        const float v0 = static_cast<float>(model.cell.y) / size;
+        const float v1 = static_cast<float>(model.cell.y + static_cast<int>(model.cell.height)) / size;
+        constexpr std::uint32_t white = 0xFFFFFFFFu;
+        const Vertex2D vertices[6] = {{left, top, u0, v0, white},     {right, top, u1, v0, white},
+                                      {right, bottom, u1, v1, white}, {left, top, u0, v0, white},
+                                      {right, bottom, u1, v1, white}, {left, bottom, u0, v1, white}};
+        const Uint32 vtxOffset = UploadVertices(vertices, sizeof(vertices), sizeof(Vertex2D));
+        if (vtxOffset == ~0u)
+        {
+            return;
+        }
+        RenderCmd cmd{};
+        cmd.type = RenderCmdType::DrawTriangles2D;
+        cmd.pipeline = pipeline;
+        cmd.texture = display;
+        cmd.sampler = s_defaultSampler;
+        cmd.vtxOffset = vtxOffset;
+        cmd.vtxStride = sizeof(Vertex2D);
+        cmd.vtxCount = 6u;
+        cmd.blendMode = BlendMode::Mixed;
+        cmd.blendEnabled = true;
+        cmd.vu.mvp =
+            glm::ortho(0.0f, static_cast<float>(s_cachedWinW), 0.0f, static_cast<float>(s_cachedWinH), -1.0f, 1.0f);
+        s_renderCmds.push_back(cmd);
+        ++s_dbgDrawCallsThisFrame;
+        FrameProfiler::Count(FrameProfiler::Counter::DrawCalls);
+    }
+
     // Replays each pending offscreen capture's recorded command range (see
     // BeginOffscreenCapture) into its own dedicated render pass, then marks those
     // commands consumed so the main pass later skips them instead of drawing them
@@ -7763,6 +8535,15 @@ private:
             // and the editor's opaque backdrop.
             const auto targetDepth = s_renderTargetDepth.find(capture.textureId);
             const bool isRenderTarget = targetDepth != s_renderTargetDepth.end();
+            if (isRenderTarget && s_frame.uiModelAtlas &&
+                ReplayRenderTargetThroughView(capture, static_cast<SDL_GPUTexture*>(textureIt->second), boneDataReady))
+            {
+                for (std::size_t i = capture.startCmd; i < capture.endCmd && i < s_renderCmds.size(); ++i)
+                {
+                    s_renderCmds[i].consumedByOffscreenCapture = true;
+                }
+                continue;
+            }
             if (!isRenderTarget && !EnsureOffscreenDepthTexture(capture.width, capture.height))
             {
                 continue;

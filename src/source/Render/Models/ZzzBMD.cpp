@@ -2297,7 +2297,10 @@ void BMD::DrawMesh(const Render::ModelDrawing::MeshDraw& draw) const
             .textureCoordinates = textureCoordinates,
             .translate = draw.skin.translate,
             .lightEnabled = usesCpuLighting,
-            .specularStrength = texture->IsSkin || texture->IsHair ? 0.0f : SpecularStrength,
+            .surface = {.model = std::string_view(Name, strnlen(Name, sizeof(Name))),
+                        .mesh = meshIndex,
+                        .skinOrHair = texture->IsSkin || texture->IsHair,
+                        .specularStrength = texture->IsSkin || texture->IsHair ? 0.0f : SpecularStrength},
         };
         // A model file's normal map (Enhanced lighting only), for draws on the mesh's own coordinates.
         if (gltfModel && useMeshTextureCoordinates)
@@ -3950,6 +3953,13 @@ bool BMD::Open2(const wchar_t* DirName, const wchar_t* ModelFileName, bool bReAl
         memcpy(m.Vertices, data + ptr, m.NumVertices * sizeof(Vertex_t));  ptr += m.NumVertices * sizeof(Vertex_t);
         memcpy(m.Normals, data + ptr, m.NumNormals * sizeof(Normal_t));   ptr += m.NumNormals * sizeof(Normal_t);
         memcpy(m.TexCoords, data + ptr, m.NumTexCoords * sizeof(TexCoord_t)); ptr += m.NumTexCoords * sizeof(TexCoord_t);
+
+        // A few shipped models give some vertices bone -8888; every per-bone table is indexed by it.
+        const auto onBone = [this](short node) { return node >= 0 && node < NumBones ? node : short{0}; };
+        for (int j = 0; j < m.NumVertices; ++j)
+            m.Vertices[j].Node = onBone(m.Vertices[j].Node);
+        for (int j = 0; j < m.NumNormals; ++j)
+            m.Normals[j].Node = onBone(m.Normals[j].Node);
 
         for (int j = 0; j < m.NumTriangles; ++j)
         {

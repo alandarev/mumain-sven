@@ -1,5 +1,7 @@
 #include "Core/Content/ContentStore.h"
 
+#include "Core/Content/ContentAudit.h"
+
 #ifndef _WIN32
 #include "Core/Platform/PathResolve.h"
 #endif
@@ -13,6 +15,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <unordered_map>
 #include <utility>
@@ -232,6 +235,8 @@ std::optional<std::string> ReadAll(const Path& path, std::string* error)
         std::string bytes(static_cast<std::size_t>(info.size), '\0');
         if (bytes.empty() || SDL_ReadStorageFile(CurrentStorage(state), stored->c_str(), bytes.data(), info.size))
         {
+            // A file read, not one looked for under a name it does not have: the lists name files that exist.
+            Audit::NoteRead(path.str());
             return bytes;
         }
         reason = SDL_GetError();
@@ -376,6 +381,43 @@ std::vector<Entry> ListFolder(const std::filesystem::path& requested)
     }
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
     return entries;
+}
+
+namespace
+{
+PackSource& Packs()
+{
+    static PackSource source;
+    return source;
+}
+
+// The packs that reached Ready from the current source.
+std::set<std::string, std::less<>>& Delivered()
+{
+    static std::set<std::string, std::less<>> packs;
+    return packs;
+}
+} // namespace
+
+void SetPackSource(PackSource source)
+{
+    Packs() = std::move(source);
+    Delivered().clear();
+}
+
+PackStatus RequestPack(std::string_view pack)
+{
+    if (!Packs())
+    {
+        return {};
+    }
+    PackStatus status = Packs()(pack);
+    // A pack that arrives, later or during this very ask, brings files the folder listings don't hold yet.
+    if (status.state == PackStatus::State::Ready && Delivered().emplace(pack).second)
+    {
+        Refresh();
+    }
+    return status;
 }
 
 void Refresh()

@@ -85,6 +85,19 @@ The generator takes two flags:
   `char*`. Today: `Game,Dialog`. Add a new group here if it needs wide chars
   (most do; the `Editor` group is the only narrow one).
 
+## Overriding texts without editing these files
+
+A distribution or a fork can keep its own wording, or add texts of a locale, outside `src/Localization`:
+put `.resx` files with the same names in a folder and configure with
+`-DMU_LOCALIZATION_OVERLAY_DIR=<folder>`. Each file holds only the entries it changes or adds:
+
+- an entry with a key of the file of the same name replaces that text;
+- a locale file the input folder doesn't have adds the locale to the group;
+- a key the default locale doesn't have is warned about and skipped, as in the input files;
+- a group the input folder doesn't have is an error.
+
+The same checks as for the other files apply to the merged texts.
+
 ## Generated C++ API
 
 ### Per-group accessors
@@ -470,9 +483,9 @@ for items whose name changes with the level, such as Box of Kundun +1 (`14,11+8`
   language stayed. Before the item data is loaded a text shows `{item:...}`
   as written (no such text is shown that early). A number no item has, or a
   level above +15, stays as written, and the rest of the text is still filled
-  in; so does a name with `%` in a Game or Dialog text, a printf format that
-  would read it as a conversion.
-- **Grammar:** languages that decline names (German, Polish) can ask for a form
+  in. When the English or displayed resource value contains a printf conversion,
+  item-name percent signs are escaped so the formatted text shows them literally.
+- **Grammar:** languages that decline names, such as German and Polish can ask for a form
   with `:gen`, `:dat`, `:acc`, `:ins` or `:loc`. The forms are part of the item
   data (`nameForms`, [item-data.md](item-data.md#name-forms)) and edited in Item
   Translations; `Tooltips/NameCases.json` gives each language its cases. A
@@ -480,7 +493,7 @@ for items whose name changes with the level, such as Box of Kundun +1 (`14,11+8`
 - **Translations** of an item's own text must name the same items as the English
   text; the case may differ (`{item:14,25}` in English, `{item:14,25:acc}` in
   Polish). The UI texts may spell a name in a language that has no item names
-  yet (Russian, Japanese, ...): a reference there would show the English name.
+  yet: a reference there would show the English name.
 
 A malformed reference in a `.resx` file (`{item:14;13}`, an unknown case) stops
 the build with the file, key and text, and so does a reference in the texts of
@@ -667,6 +680,16 @@ Buff names and descriptions are not in the `.resx` files either. They are in
 `src/bin/Data/Buffs/Buffs.json` ([buff-data.md](buff-data.md)): each buff's
 `displayName` and `description` hold the texts by language code. The game
 shows them in the UI language and falls back to English.
+
+## Warp names
+
+The names of the M window's warps are in `src/bin/Data/Maps/Warps.json`
+([warp-list.md](warp-list.md)): each warp's `name` holds the names by
+language code (`en`, `es` and `pt`, from the original client's movereq
+files). The game shows them in the UI language and falls back to English;
+the list is renamed when the language changes. `/move` and `/warp` take the
+shown name or the English `command`. The **Warp List** window of the editor
+edits the names in every UI language.
 
 ## Migration history
 

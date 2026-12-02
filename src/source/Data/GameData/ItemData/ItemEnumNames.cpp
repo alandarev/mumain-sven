@@ -69,6 +69,7 @@ constexpr std::array<EnumName<ItemTag>, static_cast<size_t>(ItemTag::Count)> Ite
     {ItemTag::BloodCastleTicketPart, "bloodCastleTicketPart"},
     {ItemTag::SecondClassQuestItem, "secondClassQuestItem"},
     {ItemTag::ThirdClassQuestItem, "thirdClassQuestItem"},
+    {ItemTag::NeedsHeroStatusQuest, "needsHeroStatusQuest"},
     {ItemTag::SummonerBook, "summonerBook"},
     {ItemTag::DivineArchangelWeapon, "divineArchangelWeapon"},
     {ItemTag::Sceptre, "sceptre"},
@@ -90,12 +91,13 @@ constexpr std::array<EnumName<ItemRequirement>, ItemRequirementCount> ItemRequir
     {ItemRequirement::Leadership, "leadership"},
 }};
 
-constexpr std::array<EnumName<ItemOptionType>, 5> ItemOptionTypeNames = {{
+constexpr std::array<EnumName<ItemOptionType>, 6> ItemOptionTypeNames = {{
     {ItemOptionType::Luck, "luck"},
     {ItemOptionType::Option, "option"},
     {ItemOptionType::Excellent, "excellent"},
     {ItemOptionType::AncientOption, "ancientOption"},
     {ItemOptionType::AncientBonus, "ancientBonus"},
+    {ItemOptionType::Wing, "wing"},
 }};
 
 constexpr std::array<EnumName<ItemTextColor>, ItemTextColorCount> ItemTextColorNames = {{

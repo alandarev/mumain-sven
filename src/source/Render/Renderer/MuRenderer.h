@@ -9,6 +9,8 @@
 //   - No #ifdef _WIN32 in game logic — cross-platform via stubs.
 #pragma once
 
+#include "FrameDescription.h"
+#include "SurfaceMaterial.h"
 #include "FramePixelReadback.h"
 #include "SceneLighting.h"
 
@@ -60,19 +62,6 @@ enum class PostProcessingView : std::uint8_t
     Scene,
     BloomSource,
     Bloom,
-};
-
-// The look profile's post-processing values (Render::Look): the bloom strength
-// (0: no bloom), the weight each wider bloom level adds to the next narrower one,
-// and how much of the map's colour grading applies (0.1 to 1).
-struct PostProcessingLook
-{
-    float bloomStrength = 0.0f;
-    float bloomLevelFalloff = 0.5f;
-    float gradingStrength = 1.0f;
-    // Ambient occlusion: how much it darkens (0: none) and how far it looks, in world units.
-    float ambientOcclusionStrength = 0.0f;
-    float ambientOcclusionRadius = 60.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -178,8 +167,8 @@ struct SkinningParameters
     SkinningTextureCoordinates textureCoordinates = SkinningTextureCoordinates::Mesh;
     bool translate = false;
     bool lightEnabled = false;
-    // Enhanced lighting only: Blinn-Phong strength declared by the item model; 0 = no highlight.
-    float specularStrength = 0.0f;
+    // Enhanced lighting only: the mesh and its declared specular, for its surface material.
+    SurfaceSource surface;
     // Enhanced lighting only: the tangent-space normal map of the draw (a texture id) and its
     // glTF scale; a scale of 0 (or no map) lights with the unperturbed normal. Classic ignores it.
     std::uint32_t normalTextureId = 0;
@@ -514,6 +503,13 @@ public:
     // Per-frame lifecycle. Called from the MuMain.cpp game loop.
     virtual void BeginFrame() {}
     virtual void EndFrame() {}
+    // How the current frame is drawn, decided in BeginFrame (FrameDescription.h); the last frame's
+    // between frames.
+    [[nodiscard]] virtual const FrameDescription& Frame() const
+    {
+        static const FrameDescription none;
+        return none;
+    }
     virtual void SetStatsEnabled(bool /*enabled*/) {}
     [[nodiscard]] virtual RendererStats GetFrameStats() const
     {
@@ -566,6 +562,24 @@ public:
     [[nodiscard]] virtual bool SetPostProcessing(bool enabled)
     {
         return !enabled;
+    }
+    // Edge smoothing (FXAA) of the 3D scene, before the UI; it works with or without the rest of
+    // post-processing. Returns false when it was requested but this backend could not build it.
+    [[nodiscard]] virtual bool SetEdgeSmoothing(bool enabled)
+    {
+        return !enabled;
+    }
+    // The 3D scene drawn at `percent` (50 to 100) of the window's size and upscaled to it before the
+    // UI (FSR 1). Returns false when a scale below 100 was requested but this backend cannot upscale.
+    [[nodiscard]] virtual bool SetRenderScale(int percent)
+    {
+        return percent >= 100;
+    }
+    // Sharpening of the 3D scene before the UI, 0 (none) to 100 (FSR 1's strongest). Returns false
+    // when sharpening was requested but this backend cannot sharpen.
+    [[nodiscard]] virtual bool SetSharpness(int percent)
+    {
+        return percent <= 0;
     }
     // The look profile's bloom and grading values; a bloom strength of 0 is no bloom.
     virtual void SetPostProcessingLook(const PostProcessingLook& /*look*/) {}
@@ -784,6 +798,15 @@ public:
     }
     // Closes the capture opened by BeginOffscreenCapture.
     virtual void EndOffscreenCapture() {}
+
+    // A model drawn for the UI (an inventory item) inside the rectangle given in window pixels, like 2D
+    // drawing. While true, the draws until EndUiModel() go to an atlas drawn like the scene (HDR, tone
+    // mapped) and the UI shows the result at this point in its draw order; false: draw as usual.
+    [[nodiscard]] virtual bool BeginUiModel(float /*left*/, float /*top*/, float /*width*/, float /*height*/)
+    {
+        return false;
+    }
+    virtual void EndUiModel() {}
     // Until the open capture closes, 2D drawing (quads, text) maps this rectangle of the window, in
     // pixels from its top-left, onto the capture instead of the whole window: native 2D lands in a
     // render target where it would have landed on screen.
@@ -907,6 +930,28 @@ public:
     }
     ScopedScreenSpaceSampling(const ScopedScreenSpaceSampling&) = delete;
     ScopedScreenSpaceSampling& operator=(const ScopedScreenSpaceSampling&) = delete;
+};
+// The draws made while it is alive are one model drawn for the UI inside the rectangle, in window
+// pixels (IMuRenderer::BeginUiModel).
+class ScopedUiModel
+{
+public:
+    ScopedUiModel(float left, float top, float width, float height)
+        : m_open(GetRenderer().BeginUiModel(left, top, width, height))
+    {
+    }
+    ~ScopedUiModel()
+    {
+        if (m_open)
+        {
+            GetRenderer().EndUiModel();
+        }
+    }
+    ScopedUiModel(const ScopedUiModel&) = delete;
+    ScopedUiModel& operator=(const ScopedUiModel&) = delete;
+
+private:
+    bool m_open;
 };
 class ScopedBloomExclusion
 {

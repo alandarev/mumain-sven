@@ -65,6 +65,14 @@ mu_add_test(
 )
 
 mu_add_test(
+    NAME sdl_gpu_depth_state_tests
+    SOURCES
+        test_sdl_gpu_depth_state.cpp
+    LINK_LIBS
+        SDL3::SDL3
+)
+
+mu_add_test(
     NAME mip_chain_tests
     SOURCES
         test_mip_chain.cpp
@@ -108,7 +116,16 @@ mu_add_test(
     SOURCES
         test_post_processing.cpp
         test_color_grading_table.cpp
+        test_edge_smoothing.cpp
+        test_render_scale.cpp
+        test_frame_extension.cpp
+        test_frame_description.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/BloomSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/FrameExtension.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/FrameDescription.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/EdgeSmoothing.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/RenderScale.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Core/Text/NumberParse.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/ColorGradingTable.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/SceneBoundary.cpp
     LINK_LIBS SDL3::SDL3 mu_test_content mu_test_path_resolve
@@ -280,6 +297,25 @@ mu_add_test(
     LINK_LIBS glm::glm
 )
 target_compile_definitions(sun_shadow_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
+
+mu_add_test(
+    NAME ui_model_atlas_tests
+    SOURCES
+        test_ui_model_atlas_layout.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/UiModelAtlasLayout.cpp
+    LINK_LIBS glm::glm
+)
+
+mu_add_test(
+    NAME final_scene_lighting_tests
+    SOURCES
+        test_final_scene_lighting.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/FinalSceneLighting.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/SunShadow.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/SceneLighting.cpp
+    LINK_LIBS glm::glm
+)
+target_compile_definitions(final_scene_lighting_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
 mu_add_test(
     NAME single_sample_twins_tests
@@ -470,4 +506,12 @@ mu_add_test(
     SOURCES test_bitmap_loader.cpp
         ${CMAKE_SOURCE_DIR}/tests/data/ClientFolderScope.cpp
     LINK_LIBS MuClient
+)
+
+mu_add_test(
+    NAME test_character_marks
+    SOURCES
+        test_character_marks.cpp
+    LINK_LIBS
+        MuClient
 )
