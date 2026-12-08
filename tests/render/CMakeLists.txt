@@ -120,6 +120,8 @@ mu_add_test(
         test_render_scale.cpp
         test_frame_extension.cpp
         test_frame_description.cpp
+        test_ambient_occlusion.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/AmbientOcclusionPlan.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/BloomSource.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/FrameExtension.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/FrameDescription.cpp
@@ -225,6 +227,15 @@ mu_add_test(
         SDL3::SDL3
 )
 
+# The device's feature sets and the vertex shaders loaded on a device without clip distances.
+mu_add_test(
+    NAME gpu_device_features_tests
+    SOURCES
+        test_gpu_device_features.cpp
+    LINK_LIBS
+        MuClient
+)
+
 mu_add_test(
     NAME gpu_skinning_path_tests
     SOURCES
@@ -287,6 +298,7 @@ mu_add_test(
         ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/WorldDynamicLights.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/LightShadowCasters.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/Terrain/TerrainLightGrid.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/SceneLighting.cpp
 )
 
 mu_add_test(
@@ -347,6 +359,8 @@ mu_add_test(
         test_tuning_controls.cpp
         test_tuning_session.cpp
         test_look_layers.cpp
+        test_graphics_quality.cpp
+        test_player_style.cpp
     LINK_LIBS
         MuClient
 )

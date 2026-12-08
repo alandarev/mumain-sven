@@ -50,6 +50,7 @@
 #include "Engine/Object/ZzzInterface.h"
 #include "Engine/Object/ZzzInventory.h"
 #include "Render/Effects/StatDownDebuffLights.h"
+#include "GameLogic/Buffs/PartyBuffs.h"
 #include "Render/Effects/ZzzEffect.h"
 #include "Engine/Object/ZzzOpenData.h"
 #include "GameLogic/Monsters/MonsterSetupApply.h"
@@ -219,6 +220,7 @@ namespace
 #include "UI/Core/WindowSystem.h"
 #include "Render/Lighting/LightMoodSetting.h"
 #include "Render/Effects/EffectDraw.h"
+#include "Render/Effects/SummonerCastEffects.h"
 
 CHARACTER* CharactersClient;
 CHARACTER CharacterView;
@@ -4062,6 +4064,8 @@ void PlayUntargetedAttackHitSound(CHARACTER* attacker, OBJECT* object)
 
 void MoveCharacter(CHARACTER* c, OBJECT* o)
 {
+    // Before combat below clears Skill, and whether or not the character is drawn this frame.
+    Render::Effects::SummonerCastEffects::LatchCastSkill(*c);
     std::optional<Audio::ScopedSoundPlace> place;
     Audio::PlaceCharacter(place, *c);
     if (o->Type == MODEL_WARCRAFT)
@@ -4736,6 +4740,7 @@ void MoveCharacter(CHARACTER* c, OBJECT* o)
             break;
         case AT_SKILL_ALICE_BERSERKER:
         case AT_SKILL_ALICE_BERSERKER_STR:
+        case AT_SKILL_BerserkerProficiency:
             Vector(1.0f, 0.1f, 0.2f, Light);
             CreateEffect(BITMAP_MAGIC + 1, o->Position, o->Angle, Light, 11, o);
             CreateEffect(MODEL_ALICE_BUFFSKILL_EFFECT, o->Position, o->Angle, Light, 0, o);
@@ -5587,8 +5592,7 @@ void MoveCharacterVisual(CHARACTER* c, OBJECT* o)
     // The head moves below only while the character is drawn and free to; a nod goes on (and ends) either way.
     const bool headMoves = o->Visible && !g_isCharacterBuff(o, eDeBuff_Harden) && !g_isCharacterBuff(o, eDeBuff_Stun) &&
                            !g_isCharacterBuff(o, eDeBuff_Sleep) && !g_isCharacterBuff(o, eBuff_Att_up_Ourforces) &&
-                           !g_isCharacterBuff(o, eBuff_Hp_up_Ourforces) &&
-                           !g_isCharacterBuff(o, eBuff_Def_up_Ourforces);
+                           !GameLogic::Buffs::HasIncreaseHealth(o) && !GameLogic::Buffs::HasIncreaseBlock(o);
     if (!headMoves)
     {
         Engine::Characters::RemoveNod(c);
@@ -10908,137 +10912,7 @@ void UpdatePlayerEffects(CHARACTER* c, OBJECT* o, BMD* b)
     }
     else if (o->CurrentAction >= PLAYER_SKILL_SLEEP && o->CurrentAction <= PLAYER_SKILL_SLEEP_FENRIR)
     {
-        auto iSkillType = CharacterAttribute->Skill[Hero->CurrentSkill];
-
-        vec3_t vLight, vRelativePos, vWorldPos;
-        Vector(1.0f, 1.0f, 1.0f, vLight);
-        Vector(0.f, 0.f, 0.f, vRelativePos);
-        Vector(0.f, 0.f, 0.f, vWorldPos);
-        b->TransformPosition(o->BoneTransform[37], vRelativePos, vWorldPos, true); // "Bip01 L Hand"
-
-        float fRot = (WorldTime * 0.0006f) * 360.0f;
-
-        // shiny
-        if (iSkillType == AT_SKILL_ALICE_SLEEP || iSkillType == AT_SKILL_ALICE_SLEEP_STR)
-        {
-            Vector(0.5f, 0.2f, 0.8f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BLIND)
-        {
-            Vector(1.0f, 1.0f, 1.0f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_THORNS)
-        {
-            Vector(0.8f, 0.5f, 0.2f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BERSERKER || iSkillType == AT_SKILL_ALICE_BERSERKER_STR)
-        {
-            Vector(1.0f, 0.1f, 0.2f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_WEAKNESS)
-        {
-            Vector(0.8f, 0.1f, 0.1f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_ENERVATION)
-        {
-            VectorCopy(Render::Effects::StatDownDebuffLights::DefenseDownColor, vLight);
-        }
-
-        if (iSkillType == AT_SKILL_ALICE_SLEEP || iSkillType == AT_SKILL_ALICE_SLEEP_STR ||
-            iSkillType == AT_SKILL_ALICE_THORNS || iSkillType == AT_SKILL_ALICE_BERSERKER ||
-            iSkillType == AT_SKILL_ALICE_BERSERKER_STR || iSkillType == AT_SKILL_ALICE_WEAKNESS ||
-            iSkillType == AT_SKILL_ALICE_ENERVATION)
-        {
-            CreateSprite(BITMAP_SHINY + 5, vWorldPos, 1.0f, vLight, o, fRot);
-            CreateSprite(BITMAP_SHINY + 5, vWorldPos, 0.7f, vLight, o, -fRot);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BLIND)
-        {
-            CreateSprite(BITMAP_SHINY + 5, vWorldPos, 1.0f, vLight, o, fRot, 1);
-            CreateSprite(BITMAP_SHINY + 5, vWorldPos, 0.7f, vLight, o, -fRot, 1);
-        }
-
-        // pin_light
-        if (iSkillType == AT_SKILL_ALICE_SLEEP || iSkillType == AT_SKILL_ALICE_SLEEP_STR)
-        {
-            Vector(0.7f, 0.0f, 0.8f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BLIND)
-        {
-            Vector(1.0f, 1.0f, 1.0f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_THORNS)
-        {
-            Vector(0.8f, 0.5f, 0.2f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BERSERKER || iSkillType == AT_SKILL_ALICE_BERSERKER_STR)
-        {
-            Vector(1.0f, 0.1f, 0.2f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_WEAKNESS)
-        {
-            Vector(0.8f, 0.1f, 0.1f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_ENERVATION)
-        {
-            VectorCopy(Render::Effects::StatDownDebuffLights::DefenseDownColor, vLight);
-        }
-
-        if (iSkillType == AT_SKILL_ALICE_SLEEP || iSkillType == AT_SKILL_ALICE_SLEEP_STR ||
-            iSkillType == AT_SKILL_ALICE_THORNS || iSkillType == AT_SKILL_ALICE_BERSERKER ||
-            iSkillType == AT_SKILL_ALICE_BERSERKER_STR || iSkillType == AT_SKILL_ALICE_WEAKNESS ||
-            iSkillType == AT_SKILL_ALICE_ENERVATION)
-        {
-            CreateSprite(BITMAP_PIN_LIGHT, vWorldPos, 1.7f, vLight, o, (float)(Random::Rand() % 360));
-            CreateSprite(BITMAP_PIN_LIGHT, vWorldPos, 1.5f, vLight, o, (float)(Random::Rand() % 360));
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BLIND)
-        {
-            CreateSprite(BITMAP_PIN_LIGHT, vWorldPos, 1.7f, vLight, o, (float)(Random::Rand() % 360), 1);
-            CreateSprite(BITMAP_PIN_LIGHT, vWorldPos, 1.5f, vLight, o, (float)(Random::Rand() % 360), 1);
-        }
-
-        // cra04, clud64
-        if (iSkillType == AT_SKILL_ALICE_SLEEP || iSkillType == AT_SKILL_ALICE_SLEEP_STR)
-        {
-            Vector(0.6f, 0.1f, 0.8f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BLIND)
-        {
-            Vector(1.0f, 1.0f, 1.0f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_THORNS)
-        {
-            Vector(0.8f, 0.5f, 0.2f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_BERSERKER || iSkillType == AT_SKILL_ALICE_BERSERKER_STR)
-        {
-            Vector(1.0f, 0.1f, 0.2f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_WEAKNESS)
-        {
-            Vector(0.8f, 0.1f, 0.1f, vLight);
-        }
-        else if (iSkillType == AT_SKILL_ALICE_ENERVATION)
-        {
-            VectorCopy(Render::Effects::StatDownDebuffLights::DefenseDownColor, vLight);
-        }
-        if (rand_fps_check(1))
-        {
-            if (iSkillType == AT_SKILL_ALICE_SLEEP || iSkillType == AT_SKILL_ALICE_SLEEP_STR ||
-                iSkillType == AT_SKILL_ALICE_THORNS || iSkillType == AT_SKILL_ALICE_BERSERKER ||
-                iSkillType == AT_SKILL_ALICE_BERSERKER_STR || iSkillType == AT_SKILL_ALICE_WEAKNESS ||
-                iSkillType == AT_SKILL_ALICE_ENERVATION)
-            {
-                CreateParticle(BITMAP_LIGHT + 2, vWorldPos, o->Angle, vLight, 0, 1.0f);
-                CreateParticle(BITMAP_CLUD64, vWorldPos, o->Angle, vLight, 3, 0.5f);
-            }
-            else if (iSkillType == AT_SKILL_ALICE_BLIND)
-            {
-                CreateParticle(BITMAP_LIGHT + 2, vWorldPos, o->Angle, vLight, 4, 1.0f);
-                CreateParticle(BITMAP_CLUD64, vWorldPos, o->Angle, vLight, 5, 0.5f);
-            }
-        }
+        Render::Effects::SummonerCastEffects::Create(*c, *b);
     }
     // ChainLighting
     else if (o->CurrentAction == PLAYER_SKILL_CHAIN_LIGHTNING)
@@ -12577,6 +12451,7 @@ namespace
 void ResetCharacterAttackState(CHARACTER* character)
 {
     character->Skill = 0;
+    character->CastEffectSkill = 0;
     character->AttackTime = 0;
     character->LastAttackEffectTime = -1;
     character->TargetCharacter = -1;

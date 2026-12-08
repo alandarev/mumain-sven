@@ -115,6 +115,10 @@ add_test(
         -P "${MU_TESTS}/platform/test_ac_std3_no_raw_imm.cmake"
 )
 add_test(
+    NAME shader_variants
+    COMMAND "${CMAKE_COMMAND}" -P "${MU_TESTS}/test_shader_variants.cmake"
+)
+add_test(
     NAME copy_runtime_assets
     COMMAND "${CMAKE_COMMAND}" -P "${MU_TESTS}/test_copy_runtime_assets.cmake"
 )
@@ -176,6 +180,20 @@ add_test(
     COMMAND "${CMAKE_COMMAND}"
         "-DMU_RENDERER_SOURCE=${MU_SOURCE}/Render/Renderer/MuRendererSDLGpu.cpp"
         -P "${MU_TESTS}/render/test_pipeline_fail_fast.cmake"
+)
+add_test(
+    NAME noclip_shader_copies_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DMU_SHADER_DIR=${MU_REPO_ROOT}/src/shaders"
+        "-DMU_DEVICE_SOURCE=${MU_SOURCE}/Render/Renderer/GpuDeviceFeatures.cpp"
+        "-DMU_BLOB_LIST=${MU_REPO_ROOT}/cmake/ValidateShaderBlobs.cmake"
+        -P "${MU_TESTS}/render/test_noclip_shader_copies.cmake"
+)
+add_test(
+    NAME post_shaders_explicit_level_contract
+    COMMAND "${CMAKE_COMMAND}"
+        "-DMU_SHADER_DIR=${MU_REPO_ROOT}/src/shaders"
+        -P "${MU_TESTS}/render/test_post_shaders_explicit_level.cmake"
 )
 add_test(
     NAME d3d12_culling_diagnostic_contract

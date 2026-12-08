@@ -3,6 +3,7 @@
 #include "Core/Utilities/Log/MuLogger.h"
 #include "Render/PostProcessing/BloomComposite.h"
 #include "Render/Renderer/FrameExtension.h"
+#include "Render/Renderer/GpuDeviceFeatures.h"
 
 #include <algorithm>
 #include <cstring>
@@ -54,6 +55,7 @@ SDL_GPUGraphicsPipeline* BuildPipeline(SDL_GPUDevice* device, SDL_GPUShader* ver
     info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
     info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    info.rasterizer_state.enable_depth_clip = Render::GpuDeviceClipsDepth();
     info.multisample_state.sample_count = description.sampleCount;
     info.target_info.color_target_descriptions = &colorTarget;
     info.target_info.num_color_targets = 1;
@@ -141,6 +143,14 @@ bool SdlGpuPostProcessing::CreatePipelines(SDL_GPUDevice* device, const SdlGpuPo
         BuildPipeline(device, shaders.fullscreenVertex, {shaders.composite, frameFormat, sampleCount, false, true});
     // Optional: without it there is no edge smoothing, the rest of post-processing stays.
     m_compositeImagePipeline = BuildPipeline(device, shaders.fullscreenVertex, {shaders.composite, frameFormat});
+    if (shaders.compositeVariant)
+    {
+        // Optional: without them the variant's frames keep the base composite.
+        m_compositeVariantPipeline = BuildPipeline(device, shaders.fullscreenVertex,
+                                                   {shaders.compositeVariant, frameFormat, sampleCount, false, true});
+        m_compositeImageVariantPipeline =
+            BuildPipeline(device, shaders.fullscreenVertex, {shaders.compositeVariant, frameFormat});
+    }
     if (!m_bloomDownPipeline || !m_bloomUpPipeline || !m_compositePipeline || !CreateSamplers() ||
         !CreateGradingTexture())
     {
@@ -157,6 +167,8 @@ void SdlGpuPostProcessing::DestroyPipelines()
     ReleasePipeline(m_device, m_bloomUpPipeline);
     ReleasePipeline(m_device, m_compositePipeline);
     ReleasePipeline(m_device, m_compositeImagePipeline);
+    ReleasePipeline(m_device, m_compositeVariantPipeline);
+    ReleasePipeline(m_device, m_compositeImageVariantPipeline);
 }
 
 bool SdlGpuPostProcessing::IsAvailable() const
@@ -386,12 +398,16 @@ void SdlGpuPostProcessing::ForgetBloom()
 
 void SdlGpuPostProcessing::DrawComposite(SDL_GPUCommandBuffer* commandBuffer, SDL_GPURenderPass* pass,
                                          SdlGpuTargetSize size, const PostProcessingLook& look,
-                                         const FrameDescription& frame, SDL_GPUTexture* ambientOcclusion,
+                                         const FrameDescription& frame, const SdlGpuCompositeOcclusion& occlusion,
                                          SdlGpuCompositeTarget target)
 {
+    SDL_GPUTexture* ambientOcclusion = occlusion.texture;
     const PostProcessingView view = frame.view;
-    SDL_GPUGraphicsPipeline* const pipeline =
-        target == SdlGpuCompositeTarget::Image ? m_compositeImagePipeline : m_compositePipeline;
+    const bool image = target == SdlGpuCompositeTarget::Image;
+    SDL_GPUGraphicsPipeline* const variant = image ? m_compositeImageVariantPipeline : m_compositeVariantPipeline;
+    SDL_GPUGraphicsPipeline* const pipeline = frame.shaderVariant && variant ? variant
+                                              : image                        ? m_compositeImagePipeline
+                                                                             : m_compositePipeline;
     if (!IsAvailable() || !pipeline || !m_sceneTexture || size.width == 0u || size.height == 0u)
     {
         return;
@@ -417,7 +433,13 @@ void SdlGpuPostProcessing::DrawComposite(SDL_GPUCommandBuffer* commandBuffer, SD
     if (view != PostProcessingView::Scene)
     {
         bloom = false;
-        if (!bloomRendered)
+        if (view == PostProcessingView::Occlusion)
+        {
+            shown = ambientOcclusion;
+            shownSampler = m_linearSampler;
+            ambientOcclusion = nullptr;
+        }
+        else if (!bloomRendered)
         {
             shown = nullptr;
         }
@@ -466,9 +488,10 @@ void SdlGpuPostProcessing::DrawComposite(SDL_GPUCommandBuffer* commandBuffer, SD
         gradingStrength,
         hdr ? HdrToneMapKnee : 1.0f,
         hdr ? DitherAmount : 0.0f,
-        ambientOcclusion && view == PostProcessingView::Scene ? look.ambientOcclusionStrength : 0.0f,
+        ambientOcclusion && view == PostProcessingView::Scene ? occlusion.strength : 0.0f,
         m_bloomSourceRendered ? 1.0f : 0.0f,
-        {toneMap[0], toneMap[1], toneMap[2], toneMap[3]}};
+        {toneMap[0], toneMap[1], toneMap[2], toneMap[3]},
+        {look.style[0], look.style[1], look.style[2], view == PostProcessingView::Scene ? look.style[3] : 0.0f}};
     SDL_PushGPUFragmentUniformData(commandBuffer, 0, &uniform, sizeof(uniform));
     SDL_DrawGPUPrimitives(pass, FullscreenVertexCount, 1, 0, 0);
 }

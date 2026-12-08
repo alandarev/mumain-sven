@@ -720,8 +720,6 @@ void DestroyWindow()
 
     SAFE_DELETE(GateAttribute);
 
-    SAFE_DELETE(SkillAttribute);
-
     SAFE_DELETE(CharacterMachine);
 
     DeleteWaterTerrain();
@@ -2138,6 +2136,19 @@ static std::string InitializeWorkingDirectoryAndLog()
     return contentRoot;
 }
 
+// The renderer error box's text: the advice, then what the log says went wrong (mu::log::RecentErrors()),
+// since a player who sees the box rarely finds MuError.log.
+static std::string RendererErrorMessage()
+{
+    std::string message = mu_wchar_to_utf8(I18N::Game::InstallTheLatestGraphicsCardDriver);
+    const std::vector<std::string> errors = mu::log::RecentErrors();
+    if (!errors.empty())
+        message += "\n";
+    for (const std::string& error : errors)
+        message += "\n" + error;
+    return message;
+}
+
 // Everything up to the first frame, as SDL_AppInit calls it; false when the client can't start. Each step that
 // succeeds pushes how to undo it, so ShutdownClient undoes a failed startup and a normal quit the same way.
 bool StartClient(char* szCmdLine)
@@ -2348,8 +2359,7 @@ bool StartClient(char* szCmdLine)
                                 static_cast<float>(initialFontSizes.fixed)))
     {
         g_ErrorReport.Write(L"SDL_gpu renderer init failed.\r\n");
-        Core::Platform::ErrorDialog::Show("SDL_gpu Renderer Error.",
-                                          mu_wchar_to_utf8(I18N::Game::InstallTheLatestGraphicsCardDriver), false);
+        Core::Platform::ErrorDialog::Show("SDL_gpu Renderer Error.", RendererErrorMessage(), false);
         return false;
     }
 
@@ -2576,7 +2586,6 @@ bool StartClient(char* szCmdLine)
 
     RendomMemoryDump = new BYTE[Random::Rand() % 100 + 1];
     GateAttribute = new GATE_ATTRIBUTE[MAX_GATES]{};
-    SkillAttribute = new SKILL_ATTRIBUTE[MAX_SKILLS]{};
     ItemAttRibuteMemoryDump = new ITEM_ATTRIBUTE[MAX_ITEM + 1024]{};
     ItemAttribute = ItemAttRibuteMemoryDump + Random::Rand() % 1024;
     CharacterMemoryDump = new CHARACTER[MAX_CHARACTERS_CLIENT + 1 + 128]{};
@@ -2585,7 +2594,6 @@ bool StartClient(char* szCmdLine)
 
     memset(GateAttribute, 0, sizeof(GATE_ATTRIBUTE) * (MAX_GATES));
     memset(ItemAttribute, 0, sizeof(ITEM_ATTRIBUTE) * (MAX_ITEM));
-    memset(SkillAttribute, 0, sizeof(SKILL_ATTRIBUTE) * (MAX_SKILLS));
     memset(CharacterMachine, 0, sizeof(CHARACTER_MACHINE));
 
     CharacterAttribute = &CharacterMachine->Character;

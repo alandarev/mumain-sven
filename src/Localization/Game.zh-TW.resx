@@ -8851,6 +8851,9 @@
   <data name="Socket items" xml:space="preserve">
     <value>插座項目</value>
   </data>
+  <data name="Socket items hint" xml:space="preserve">
+    <value>拾取鑲嵌孔數量不少於此值的物品 (1-5)。</value>
+  </data>
   <data name="Item Refinement" xml:space="preserve">
     <value>物品精煉</value>
   </data>
@@ -9132,5 +9135,14 @@
   </data>
   <data name="Warp resets %d" xml:space="preserve">
     <value>轉生 %d</value>
+  </data>
+  <data name="Buff countdown" xml:space="preserve">
+    <value>增益倒數</value>
+  </data>
+  <data name="Off" xml:space="preserve">
+    <value>關閉</value>
+  </data>
+  <data name="Tuning Seconds Unit" xml:space="preserve">
+    <value>秒</value>
   </data>
 </root>

@@ -169,8 +169,20 @@ function(mu_expect_renderer_metadata shader_name expected_samplers expected_stor
         "createShader\\(\"${source_name}\",[ \t\r\n]*\"${stage}\",[ \t\r\n]*SDL_GPU_SHADERSTAGE_[A-Z]+,[ \t\r\n]*([0-9]+),[ \t\r\n]*([0-9]+),[ \t\r\n]*([0-9]+),"
         metadata_match "${renderer_source}")
     if(metadata_match STREQUAL "")
-        mu_add_shader_validation_error("${shader_name}: LoadShaders() metadata not found")
-        return()
+        # A frame extension's shader, loaded through mu::ShaderLoader (no storage buffers).
+        set(loader_stage Vertex)
+        if(stage STREQUAL "frag")
+            set(loader_stage Fragment)
+        endif()
+        string(REGEX MATCH
+            "Load\\(\"${source_name}\",[ \t\r\n]*ShaderStage::${loader_stage},[ \t\r\n]*([0-9]+)u,[ \t\r\n]*([0-9]+)u\\)"
+            metadata_match "${extension_sources}")
+        if(metadata_match STREQUAL "")
+            mu_add_shader_validation_error("${shader_name}: LoadShaders() or frame extension metadata not found")
+            return()
+        endif()
+        set(CMAKE_MATCH_3 "${CMAKE_MATCH_2}")
+        set(CMAKE_MATCH_2 0)
     endif()
 
     if(NOT CMAKE_MATCH_1 EQUAL expected_samplers
@@ -178,6 +190,14 @@ function(mu_expect_renderer_metadata shader_name expected_samplers expected_stor
             OR NOT CMAKE_MATCH_3 EQUAL expected_uniforms)
         mu_add_shader_validation_error(
             "${shader_name}: LoadShaders() metadata ${CMAKE_MATCH_1}/${CMAKE_MATCH_2}/${CMAKE_MATCH_3}, expected ${expected_samplers}/${expected_storage}/${expected_uniforms}")
+    endif()
+
+    # A fragment shader's variant is created with the samplers and uniform buffers s_shaderVariantSlots copies.
+    string(REGEX MATCH "\\{&s_[A-Za-z]+, \"${source_name}\", ([0-9]+), ([0-9]+)," slot_match "${renderer_source}")
+    if(stage STREQUAL "frag" AND NOT slot_match STREQUAL ""
+            AND (NOT CMAKE_MATCH_1 EQUAL expected_samplers OR NOT CMAKE_MATCH_2 EQUAL expected_uniforms))
+        mu_add_shader_validation_error(
+            "${shader_name}: s_shaderVariantSlots metadata ${CMAKE_MATCH_1}/${CMAKE_MATCH_2}, expected ${expected_samplers}/${expected_uniforms}")
     endif()
 endfunction()
 
@@ -271,10 +291,21 @@ function(mu_expect_msl_layout shader_name stage msl input_locations sampler_coun
 endfunction()
 
 file(READ "${MU_RENDERER_SOURCE}" renderer_source)
+# The frame extensions that load their own shaders (mu::ShaderLoader), anywhere under Render/.
+get_filename_component(renderer_dir "${MU_RENDERER_SOURCE}" DIRECTORY)
+file(GLOB_RECURSE extension_files "${renderer_dir}/../*.cpp")
+set(extension_sources "")
+foreach(extension_file IN LISTS extension_files)
+    file(READ "${extension_file}" extension_source)
+    string(APPEND extension_sources "${extension_source}")
+endforeach()
 if(NOT blob_mode)
     file(MAKE_DIRECTORY "${MU_SHADER_REFLECTION_OUTPUT_DIR}")
 endif()
 set_property(GLOBAL PROPERTY MU_SHADER_VALIDATION_ERRORS "")
+
+# The roles the shaders include by name (CMakeLists.txt MU_SHADER_ROLES_DIR).
+set(MU_SHADER_ROLES_DIR "${MU_SHADER_SOURCE_DIR}/roles")
 
 # shader|stage|vertex locations|samplers|storage buffers|uniform buffers
 set(shader_specs
@@ -298,6 +329,7 @@ set(shader_specs
     "post_composite.frag|frag||5|0|1"
     "post_ao.frag|frag||1|0|1"
     "post_ao_blur.frag|frag||2|0|1"
+    "post_ao_upsample.frag|frag||2|0|1"
     "post_fxaa.frag|frag||1|0|1"
     "post_fsr_easu.frag|frag||1|0|1"
     "post_fsr_rcas.frag|frag||1|0|1"
@@ -305,6 +337,37 @@ set(shader_specs
     "ui_model_resolve.frag|frag||1|0|1"
     "ui_model_coverage.frag|frag||0|0|0"
 )
+
+# Each shader variant (ShaderVariants.cmake) keeps its shader's interface: its shader's spec under its own name, then
+# the shader it is compiled from and its variant folder.
+include("${CMAKE_CURRENT_LIST_DIR}/ShaderVariants.cmake")
+block(SCOPE_FOR VARIABLES PROPAGATE shader_specs)
+    set(stage_names)
+    foreach(shader_spec IN LISTS shader_specs)
+        string(REGEX MATCH "^[^|]+" stage_name "${shader_spec}")
+        list(APPEND stage_names "${stage_name}")
+    endforeach()
+    # The shaders checked: the source folder given, else the repository's.
+    set(variant_source_dir "${CMAKE_CURRENT_LIST_DIR}/../src/shaders")
+    if(DEFINED MU_SHADER_SOURCE_DIR AND NOT MU_SHADER_SOURCE_DIR STREQUAL "")
+        set(variant_source_dir "${MU_SHADER_SOURCE_DIR}")
+    endif()
+    mu_shader_variants(shader_variants "${variant_source_dir}" ${stage_names})
+    foreach(shader_variant IN LISTS shader_variants)
+        string(REPLACE "|" ";" variant_fields "${shader_variant}")
+        list(GET variant_fields 0 variant_stage)
+        list(GET variant_fields 1 source_stage)
+        list(GET variant_fields 2 variant_dir)
+        foreach(shader_spec IN LISTS shader_specs)
+            string(FIND "${shader_spec}" "${source_stage}|" spec_position)
+            if(spec_position EQUAL 0)
+                string(REGEX REPLACE "^[^|]+" "${variant_stage}" variant_spec "${shader_spec}")
+                list(APPEND shader_specs "${variant_spec}|${source_stage}|${variant_dir}")
+                break()
+            endif()
+        endforeach()
+    endforeach()
+endblock()
 
 foreach(shader_spec IN LISTS shader_specs)
     string(REPLACE "|" ";" shader_fields "${shader_spec}")
@@ -314,22 +377,33 @@ foreach(shader_spec IN LISTS shader_specs)
     list(GET shader_fields 3 sampler_count)
     list(GET shader_fields 4 storage_count)
     list(GET shader_fields 5 uniform_count)
+    set(source_name "${shader_name}")
+    set(include_dirs "${MU_SHADER_ROLES_DIR}")
+    list(LENGTH shader_fields field_count)
+    if(field_count EQUAL 8)
+        list(GET shader_fields 6 source_name)
+        list(GET shader_fields 7 variant_dir)
+        list(PREPEND include_dirs "${variant_dir}")
+    endif()
 
     if(blob_mode)
         set(spv_path "${MU_SHADER_BLOB_DIR}/${shader_name}.spv")
         set(msl_path "${MU_SHADER_BLOB_DIR}/${shader_name}.msl")
     else()
-        set(source_path "${MU_SHADER_SOURCE_DIR}/${shader_name}.hlsl")
+        set(source_path "${MU_SHADER_SOURCE_DIR}/${source_name}.hlsl")
         set(spv_path "${MU_SHADER_REFLECTION_OUTPUT_DIR}/${shader_name}.spv")
         set(json_path "${MU_SHADER_REFLECTION_OUTPUT_DIR}/${shader_name}.json")
         set(msl_path "${MU_SHADER_REFLECTION_OUTPUT_DIR}/${shader_name}.msl")
         file(READ "${source_path}" hlsl)
         # As mu_add_shader: declared bindings, except beside storage buffers (also those of an included .hlsli).
-        string(REGEX MATCHALL "#include \"[^\"]+\"" shader_includes "${hlsl}")
-        foreach(shader_include IN LISTS shader_includes)
-            string(REGEX REPLACE "#include \"([^\"]+)\"" "\\1" shader_include "${shader_include}")
-            file(READ "${MU_SHADER_SOURCE_DIR}/${shader_include}" include_source)
+        mu_shader_include_files(shader_files "${source_path}" ${include_dirs})
+        foreach(shader_file IN LISTS shader_files)
+            file(READ "${shader_file}" include_source)
             string(APPEND hlsl "${include_source}")
+        endforeach()
+        set(glslang_includes)
+        foreach(include_dir IN LISTS include_dirs)
+            list(APPEND glslang_includes "-I${include_dir}")
         endforeach()
         set(msl_flags)
         if(NOT hlsl MATCHES "StructuredBuffer|ByteAddressBuffer")
@@ -337,7 +411,8 @@ foreach(shader_spec IN LISTS shader_specs)
         endif()
 
         execute_process(
-            COMMAND "${GLSLANG_EXE}" -V -D -S "${stage}" -e main -o "${spv_path}" "${source_path}"
+            COMMAND "${GLSLANG_EXE}" -V -D -S "${stage}" -e main ${glslang_includes} -o "${spv_path}"
+                    "${source_path}"
             RESULT_VARIABLE compile_result
             OUTPUT_VARIABLE compile_output
             ERROR_VARIABLE compile_error
@@ -392,7 +467,7 @@ foreach(shader_spec IN LISTS shader_specs)
     mu_expect_resource_bindings("${shader_name}" "${reflection_json}" ubos "${uniform_count}" "${uniform_set}")
     mu_expect_resource_bindings("${shader_name}" "${reflection_json}" textures 0 "${resource_set}")
     mu_expect_resource_bindings("${shader_name}" "${reflection_json}" images 0 "${resource_set}")
-    mu_expect_renderer_metadata("${shader_name}" "${sampler_count}" "${storage_count}" "${uniform_count}")
+    mu_expect_renderer_metadata("${source_name}" "${sampler_count}" "${storage_count}" "${uniform_count}")
     mu_expect_msl_layout("${shader_name}" "${stage}" "${msl}" "${input_locations}" "${sampler_count}" "${storage_count}" "${uniform_count}")
     mu_expect_msl_binding_order("${shader_name}" "${reflection_json}" separate_images texture "${msl}")
     mu_expect_msl_binding_order("${shader_name}" "${reflection_json}" separate_samplers sampler "${msl}")

@@ -2,7 +2,11 @@
 
 #include "Render/Renderer/FrameDescription.h"
 #include "Render/Renderer/FrameExtension.h"
+#include "Render/Renderer/SceneLighting.h"
 
+#include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -18,6 +22,24 @@ public:
 
 private:
     bool m_hdr;
+};
+
+class VariantExtension final : public mu::FrameExtension
+{
+public:
+    VariantExtension(std::string_view variant, bool uses) : m_variant(variant), m_uses(uses) {}
+    [[nodiscard]] std::string_view ShaderVariant() const override
+    {
+        return m_variant;
+    }
+    [[nodiscard]] bool UsesShaderVariant() const override
+    {
+        return m_uses;
+    }
+
+private:
+    std::string_view m_variant;
+    bool m_uses;
 };
 
 // Writes its lane, after doubling what an earlier extension left there.
@@ -89,6 +111,25 @@ TEST_CASE("any frame extension can ask for the HDR scene [render][frame_extensio
     CHECK_FALSE(mu::AnyNeedsHdrScene(mu::FrameExtensions()));
 }
 
+TEST_CASE("the first frame extension that names a shader variant owns it [render][frame_extension]")
+{
+    VariantExtension none({}, true);
+    VariantExtension warm("warm", false);
+    VariantExtension cool("cool", true);
+    Unregister unregister{{&none, &warm, &cool}};
+    CHECK(mu::NamedShaderVariant(mu::FrameExtensions()).empty());
+    CHECK_FALSE(mu::UsesNamedShaderVariant(mu::FrameExtensions()));
+    mu::RegisterFrameExtension(&none);
+    mu::RegisterFrameExtension(&cool, 1);
+    mu::RegisterFrameExtension(&warm);
+    // warm runs before cool: its variant is the frame's, and it doesn't use it now.
+    CHECK(mu::NamedShaderVariant(mu::FrameExtensions()) == "warm");
+    CHECK_FALSE(mu::UsesNamedShaderVariant(mu::FrameExtensions()));
+    mu::UnregisterFrameExtension(&warm);
+    CHECK(mu::NamedShaderVariant(mu::FrameExtensions()) == "cool");
+    CHECK(mu::UsesNamedShaderVariant(mu::FrameExtensions()));
+}
+
 TEST_CASE("frame extensions run by order, then registration, once each [render][frame_extension]")
 {
     LaneExtension late(0, 1.0f, L"$late");
@@ -140,6 +181,44 @@ TEST_CASE("frame extensions set the composite's tone-map parameters in order [re
     mu::RegisterFrameExtension(&second);
     CHECK(mu::ToneMapParametersFor(kHdrFrame, mu::FrameExtensions()) == mu::ToneMapParameters{3.0f, 5.0f, 0.0f, 0.0f});
     CHECK(mu::ToneMapParametersFor(kFrame, mu::FrameExtensions()) == mu::ToneMapParameters{0.0f, 5.0f, 0.0f, 0.0f});
+}
+
+TEST_CASE("frame extensions give the UI models their own lighting and tone map [render][frame_extension]")
+{
+    // Lights the UI models apart from the scene and halves their composite's lane 0.
+    class UiModelExtension final : public mu::FrameExtension
+    {
+    public:
+        void AdjustToneMapParameters(const mu::FrameDescription&, mu::ToneMapParameters& parameters) const override
+        {
+            parameters[0] = 2.0f;
+        }
+        void AdjustUiModelLighting(const mu::FrameDescription&, mu::SceneLightingUniform& lighting) const override
+        {
+            lighting.diffuseCurve[1] = lighting.diffuseCurve[1] * 2.0f + 1.0f;
+        }
+        void AdjustUiModelToneMap(const mu::FrameDescription&, mu::ToneMapParameters& parameters) const override
+        {
+            parameters[0] *= 0.5f;
+        }
+    };
+
+    mu::SceneLightingUniform lighting{};
+    lighting.diffuseCurve[1] = 0.25f;
+    mu::AdjustUiModelLightingFor(kHdrFrame, lighting, mu::FrameExtensions());
+    CHECK(lighting.diffuseCurve[1] == 0.25f);
+    CHECK(mu::UiModelToneMapParametersFor(kHdrFrame, mu::FrameExtensions()) == mu::ToneMapParameters{});
+
+    UiModelExtension first;
+    UiModelExtension second;
+    Unregister unregister{{&first, &second}};
+    mu::RegisterFrameExtension(&first);
+    mu::RegisterFrameExtension(&second);
+    mu::AdjustUiModelLightingFor(kHdrFrame, lighting, mu::FrameExtensions());
+    CHECK(lighting.diffuseCurve[1] == 4.0f);
+    // The composite's parameters first (2), then each UI model adjustment.
+    CHECK(mu::ToneMapParametersFor(kHdrFrame, mu::FrameExtensions())[0] == 2.0f);
+    CHECK(mu::UiModelToneMapParametersFor(kHdrFrame, mu::FrameExtensions())[0] == 0.5f);
 }
 
 TEST_CASE("frame extensions set a surface material's lanes after the model's specular [render][frame_extension]")
@@ -211,6 +290,8 @@ TEST_CASE("a frame extension's defaults leave the frame as it is [render][frame_
     mu::DrawParameters parameters{};
     defaults.AdjustDrawParameters(kFrame, true, kAnyMode, parameters);
     CHECK_FALSE(defaults.NeedsHdrScene());
+    CHECK(defaults.ShaderVariant().empty());
+    CHECK_FALSE(defaults.UsesShaderVariant());
     CHECK(parameters == mu::DrawParameters{});
     mu::ToneMapParameters toneMap{};
     defaults.AdjustToneMapParameters(kHdrFrame, toneMap);
@@ -218,6 +299,113 @@ TEST_CASE("a frame extension's defaults leave the frame as it is [render][frame_
     mu::SurfaceMaterial material{0.5f, 0.0f, 0.0f, 0.0f};
     defaults.AdjustSurfaceMaterial(kFrame, {.model = "Helm01"}, material);
     CHECK(material == mu::SurfaceMaterial{0.5f, 0.0f, 0.0f, 0.0f});
+    mu::SceneLightingUniform lighting{};
+    lighting.diffuseCurve[1] = 0.3f;
+    defaults.AdjustUiModelLighting(kHdrFrame, lighting);
+    CHECK(lighting.diffuseCurve[1] == 0.3f);
+    defaults.AdjustUiModelToneMap(kHdrFrame, toneMap);
+    CHECK(toneMap == mu::ToneMapParameters{});
     CHECK(defaults.ProvideGradingTable(kHdrFrame) == nullptr);
     CHECK_FALSE(defaults.HandleDeveloperCommand(L"$look linear on"));
+    CHECK(defaults.Needs(kHdrFrame) == mu::FrameNeeds{});
+}
+
+namespace
+{
+// Records the frame-pass hooks' calls; each instance tags its calls with its own name.
+class PassExtension final : public mu::FrameExtension
+{
+public:
+    PassExtension(std::vector<std::string>& calls, std::string name, mu::FrameNeeds needs)
+        : m_calls(calls), m_name(std::move(name)), m_needs(needs)
+    {
+    }
+    [[nodiscard]] mu::FrameNeeds Needs(const mu::FrameDescription&) const override
+    {
+        return m_needs;
+    }
+    void RenderAfterScene(mu::FramePassContext& context) override
+    {
+        m_calls.push_back(m_name + " after");
+        filledLayer = context.compositeLayers.FillOcclusion(texture, strength);
+    }
+    void FrameWithoutScene() override
+    {
+        m_calls.push_back(m_name + " without");
+    }
+
+    SDL_GPUTexture* texture = nullptr;
+    float strength = 0.0f;
+    bool filledLayer = false;
+
+private:
+    std::vector<std::string>& m_calls;
+    std::string m_name;
+    mu::FrameNeeds m_needs;
+};
+
+SDL_GPUTexture* FakeTexture(std::uintptr_t id)
+{
+    return reinterpret_cast<SDL_GPUTexture*>(id);
+}
+} // namespace
+
+TEST_CASE("frame extensions' needs are merged [render][frame_extension]")
+{
+    std::vector<std::string> calls;
+    PassExtension none(calls, "none", {});
+    PassExtension depth(calls, "depth", {.sceneDepth = true});
+    PassExtension bloom(calls, "bloom", {.bloomSource = true});
+    std::vector<mu::FrameExtension*> extensions;
+    CHECK(mu::FrameNeedsFor(kFrame, extensions) == mu::FrameNeeds{});
+    extensions = {&none};
+    CHECK(mu::FrameNeedsFor(kFrame, extensions) == mu::FrameNeeds{});
+    extensions = {&none, &depth};
+    CHECK(mu::FrameNeedsFor(kFrame, extensions) == mu::FrameNeeds{.sceneDepth = true});
+    extensions = {&none, &depth, &bloom};
+    CHECK(mu::FrameNeedsFor(kFrame, extensions) == mu::FrameNeeds{.sceneDepth = true, .bloomSource = true});
+}
+
+TEST_CASE("passes after the scene run in order and the first occlusion layer stands [render][frame_extension]")
+{
+    std::vector<std::string> calls;
+    PassExtension empty(calls, "empty", {});
+    PassExtension first(calls, "first", {});
+    PassExtension second(calls, "second", {});
+    first.texture = FakeTexture(0x10);
+    first.strength = 0.5f;
+    second.texture = FakeTexture(0x20);
+    second.strength = 0.8f;
+    std::vector<mu::FrameExtension*> extensions{&empty, &first, &second};
+
+    const mu::SceneLightingUniform lighting{};
+    const mu::DynamicLightsUniform lights{};
+    const mu::SceneCamera camera{};
+    mu::CompositeLayers layers;
+    mu::FramePassContext context{kHdrFrame, nullptr, nullptr, 64u,      32u,    nullptr, nullptr,
+                                 nullptr,   nullptr, false,   lighting, lights, camera,  layers};
+    mu::RenderAfterSceneFor(context, extensions);
+
+    CHECK(calls == std::vector<std::string>{"empty after", "first after", "second after"});
+    // A null texture fills nothing, so the next extension still can.
+    CHECK_FALSE(empty.filledLayer);
+    CHECK(first.filledLayer);
+    CHECK_FALSE(second.filledLayer);
+    CHECK(layers.Occlusion() == FakeTexture(0x10));
+    CHECK(layers.OcclusionStrength() == 0.5f);
+
+    mu::CompositeLayers untouched;
+    CHECK_FALSE(untouched.FillOcclusion(nullptr, 1.0f));
+    CHECK(untouched.Occlusion() == nullptr);
+    CHECK(untouched.OcclusionStrength() == 0.0f);
+}
+
+TEST_CASE("a frame without the scene's passes tells every extension in order [render][frame_extension]")
+{
+    std::vector<std::string> calls;
+    PassExtension first(calls, "first", {});
+    PassExtension second(calls, "second", {});
+    std::vector<mu::FrameExtension*> extensions{&first, &second};
+    mu::FrameWithoutSceneFor(extensions);
+    CHECK(calls == std::vector<std::string>{"first without", "second without"});
 }

@@ -8868,6 +8868,9 @@
   <data name="Socket items" xml:space="preserve">
     <value>Предмети розетки</value>
   </data>
+  <data name="Socket items hint" xml:space="preserve">
+    <value>Підбирає предмети, що мають щонайменше вказану кількість сокетів (1-5).</value>
+  </data>
   <data name="Item Refinement" xml:space="preserve">
     <value>Уточнення пункту</value>
   </data>
@@ -9149,5 +9152,14 @@
   </data>
   <data name="Warp resets %d" xml:space="preserve">
     <value>Р %d</value>
+  </data>
+  <data name="Buff countdown" xml:space="preserve">
+    <value>Відлік бафів</value>
+  </data>
+  <data name="Off" xml:space="preserve">
+    <value>Вимк.</value>
+  </data>
+  <data name="Tuning Seconds Unit" xml:space="preserve">
+    <value>с</value>
   </data>
 </root>

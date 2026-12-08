@@ -101,6 +101,11 @@ namespace mu::ui::window
             DropdownRenderScale = 9,
             DropdownSharpness = 10,
             DropdownWindowMode = 11,
+            DropdownGraphicsQuality = 12,
+            DropdownStyleBrightness = 13,
+            DropdownStyleWarmth = 14,
+            DropdownStyleContrast = 15,
+            DropdownBuffCountdown = 16,
             DropdownCount
         };
 
@@ -122,6 +127,11 @@ namespace mu::ui::window
         // Video tab's FPS Limit row -- indexes the fixed s_FpsCapValues table (.cpp), no combo-init
         // needed since the list never changes at runtime (unlike resolutions).
         int FindCurrentFpsCapIndex();
+
+        // Interface tab's Buff countdown row (buffs design B14) -- indexes GameLogic::Buffs::BuffCountdownChoices;
+        // FindBuffCountdownChoice says which choice a hand-edited config value shows.
+        int FindCurrentBuffCountdownIndex();
+        void RmlBuffCountdownChanged(int index);
 
         void RefreshThemeChoices();
         int FindCurrentThemeIndex();
@@ -197,8 +207,15 @@ namespace mu::ui::window
         void RmlToggleEnhancedMovement();
         // Edge smoothing ([Render] EdgeSmoothing), applied while the Enhanced look is active.
         void RmlToggleEdgeSmoothing();
+        // Bloom and ambient occlusion ([Render] Bloom, AmbientOcclusion), read every frame.
+        void RmlToggleBloom();
+        void RmlToggleAmbientOcclusion();
+        // Graphics quality (Render/Look/GraphicsQuality.h): sets the tier's settings; Custom is only shown.
+        void RmlGraphicsQualityChanged(int index);
+        // The player's style ([Render] StyleBrightness, StyleWarmth, StyleContrast), one step per option.
+        void RmlStyleChanged(int dropdown, int index);
         // The player's tuning under each feature (Render/Look/TuningControls.h): a group's label
-        // or chevron expands it (never its switch), "More settings" its specialist rows. A slider
+        // or chevron expands it (never its switch), "Advanced" its specialist rows. A slider
         // previews while it is pressed, dragged or stepped by a key and is saved when the pointer
         // or key is released, the slider loses focus or the window closes
         // (FinishTuningInteraction()). Controls by Render::Look::TuningControlId, groups by
@@ -345,6 +362,12 @@ namespace mu::ui::window
             Rml::String fpsCapRowLabel;
             Rml::String fpsCapValueLabel;
 
+            // Interface tab -- under how many seconds left a buff icon shows its seconds.
+            std::vector<Rml::String> buffCountdownLabels;
+            int buffCountdownIndex = 0;
+            Rml::String buffCountdownRowLabel;
+            Rml::String buffCountdownValueLabel;
+
             // Graphics tab -- DXP-23's per-system effect-cost toggles, promoted to a real setting.
             bool disableEffects = false;
             Rml::String disableEffectsLabel;
@@ -388,6 +411,32 @@ namespace mu::ui::window
             bool edgeSmoothing = false;
             Rml::String edgeSmoothingLabel;
             Rml::String edgeSmoothingTooltip;
+            bool bloom = false;
+            Rml::String bloomLabel;
+            Rml::String bloomTooltip;
+            bool ambientOcclusion = false;
+            Rml::String ambientOcclusionLabel;
+            Rml::String ambientOcclusionTooltip;
+            // Graphics quality: the tiers' labels, the matching tier's index (-1 for Custom) and its label.
+            std::vector<Rml::String> graphicsQualityLabels;
+            int graphicsQualityIndex = -1;
+            Rml::String graphicsQualityRowLabel;
+            Rml::String graphicsQualityValueLabel;
+            Rml::String graphicsQualityTooltip;
+            // The style rows share their step labels ("-5" to "+5", 0 as Default).
+            std::vector<Rml::String> styleLabels;
+            int styleBrightnessIndex = 0;
+            Rml::String styleBrightnessRowLabel;
+            Rml::String styleBrightnessValueLabel;
+            Rml::String styleBrightnessTooltip;
+            int styleWarmthIndex = 0;
+            Rml::String styleWarmthRowLabel;
+            Rml::String styleWarmthValueLabel;
+            Rml::String styleWarmthTooltip;
+            int styleContrastIndex = 0;
+            Rml::String styleContrastRowLabel;
+            Rml::String styleContrastValueLabel;
+            Rml::String styleContrastTooltip;
             // The player's tuning, per group (Render::Look::TuningGroup): its common and its "More
             // settings" rows, whether it is expanded, and why its sliders do not apply (empty when
             // they do).
@@ -514,6 +563,7 @@ namespace mu::ui::window
         // s_FpsCapValues (kFpsCapValues in the .cpp), seeded by matching GameConfig::GetFpsCap().
         bool m_bVsyncEnabled;
         int m_iFpsCapIndex;
+        int m_iBuffCountdownIndex = 0;
 
         // Graphics tab -- DXP-23's per-system effect-cost toggles, seeded from their matching new
         // GameConfig getters; each one calls both the live MainScene.h setter and its GameConfig

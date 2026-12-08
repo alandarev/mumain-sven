@@ -173,6 +173,7 @@ variants or option words. An online keyword need not select the same items offli
 | `statProfile` | The item's profile in the [item stat file](#item-stats-by-level): what its + level, excellent options, ancient set and option level add to its stats and requirements. `"default"` names the default. The [profile rules](#item-stats-by-level) of the item stat file say which profile an item's data gives it: in the shipped file `sceptre` for the items with the `sceptre` tag, `book` for summoner books, `shield` for shields, `weapon` for the other items with a weapon kind (not arrows and bolts), `armor` for helms, armour, pants, gloves and boots, `scroll` for the items of group 15 with requirements, `orb` for the items of group 12 with stat requirements (the orbs, crystals and the Dark Lord's scrolls), `helper` for the items of groups 13 and 14 with a base level requirement (`requirements.level`; the Transformation Ring's comes from `requirementsByLevel`, so it has the default), and a wing tier's profile for wings (`firstTierWing`, `secondTierWing`, `secondTierCape` for the second tier capes, `thirdTierWing`, `smallWing`). While an item has the profile its data gives, the bmd import and the item editor keep it matching (also when it moves an item to another number); a profile written in the file that differs from it stays as long as it differs: the Horn of Fenrir's data gives `helper`, and it names `"default"`. A left-out profile always follows the data; while the data gives one, the item has the default and loading warns about it, as for item files saved before the field. An item whose data stops giving its profile loses the profile's terms: a bow made one-handed, which is then no bow, loses the `weapon` profile's strength per option level |
 | `options` | The [option definitions](#item-options) the item can have, by name: `["luck"]`. The game reads only this list: an item without it has no options. An item file saved before the field has no lists, and the item editor keeps an empty list as it keeps any list that differs from the rules, so such a file needs its lists written into it (the shipped files have them). The [option rules](#option-rules) say which list an item's data gives it; while an item has that list, the bmd import and the item editor keep it matching (also when they move an item to another number), and a list written in the file that differs from it stays as long as it differs, an empty one too. Saving writes it in the order the game takes the definitions in (by type, then by name) |
 | `twoHanded` | Weapon needs both hands |
+| `maximumSockets` | How many socket slots for seed spheres the item can have, 0 to 5 (OpenMU's `MaximumSockets`); left out = 0, no socket item. The client shows and counts the socket options of items above 0. The bmd import keeps it |
 | `skill` | Skill the item gives |
 | `level` | Item level (the drop level); also used in price and damage calculations |
 | `durability`, `magicDurability` | Durability at item level 0; an item with `magicDurability` (staffs, sticks, books) uses it as its maximum durability instead |
@@ -746,6 +747,32 @@ and are in the code (`GameLogic/Items/TradeRestrictions.cpp`,
 
 These checks only decide what the client allows. The server has its own
 checks; the design document lists how the flags map to OpenMU.
+
+### The trade change warning
+
+The trade window remembers some of the items the partner offers. When the
+partner takes one out and puts in a worse copy of the same type, the window
+marks it in red and the confirm button asks first (`CTrade::BackUpYourInven`,
+`CTrade::AlertYourTradeInven`). Which items it remembers is an item rule in
+`GameLogic/Items/TradeChangeWarning.cpp`:
+
+- the pets (13,0) to (13,4), up to the Dark Horse, and the Horn of Fenrir;
+- the Jewels of Bless, Soul, Life, Guardian and Chaos, and every packed
+  jewel or stone;
+- the wings (12,0) to (12,6) and (12,36) to (12,43), the capes (12,49) and
+  (12,50), and the Cape of Lord;
+- weapons and armor from +5;
+- anything with excellent options.
+
+Potions, boxes, tickets and the other items of groups 13 to 15 are not
+remembered. The original client compared with `>=` on two lines meant for
+one item each (the Jewel of Guardian and the Cape of Lord), so it
+remembered every item from (13,30) on and warned about a smaller stack of
+potions (#671).
+
+"Worse" is `CompareItem`: it compares the level, then the skill, the
+excellent options, the special options, the additional option, and last
+the durability.
 
 ## Item stats by level
 
@@ -1525,7 +1552,7 @@ and server share.
 | `effect` | What the model does before it is drawn (sprites and particles on its bones, a pulsing glow mesh, ...), see below. Optional. |
 | `effectValues` | The values the item sets for the fields of its effect that each item sets, like `renderStyleValues`. Optional. |
 | `cloth` | `true` for capes that are worn as cloth: when one is put on or taken off, the character's cloth is deleted, so the next cape builds its own. Optional. The flag does not make a cape cloth; which capes are drawn as cloth, and how, is still decided in code. |
-| `material` | `{ "specular": 0.5 }`: the strength of the highlight under Enhanced lighting, 0 (none) to 1; see [enhanced-look.md](enhanced-look.md). Optional. |
+| `material` | `{ "specular": 0.5, "roughness": 0.4, "metallic": 1 }`: `specular` is the strength of the highlight under Enhanced lighting, 0 (none) to 1; see [enhanced-look.md](enhanced-look.md). `roughness` and `metallic` (0 to 1, glTF's metallic-roughness values) are for a surface shading that uses them (a frame extension's `AdjustSurfaceMaterial`); the built-in shading ignores them. Each is optional. |
 
 `inventory` and `ground` hold these values; a missing value has the
 default, which is the look of items without values of their own:

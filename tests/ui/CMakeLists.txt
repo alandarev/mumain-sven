@@ -74,6 +74,13 @@ mu_add_test(
 )
 
 mu_add_test(
+    NAME trade_change_warning_tests
+    SOURCES
+        test_trade_change_warning.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/GameLogic/Items/TradeChangeWarning.cpp
+)
+
+mu_add_test(
     NAME jewel_unmix_selection_tests
     SOURCES
         test_jewel_unmix_selection.cpp
@@ -177,9 +184,18 @@ mu_add_test(
     SOURCES
         test_rml_stacking_order.cpp
         ${CMAKE_SOURCE_DIR}/src/source/UI/RmlBridge/RmlStackingOrder.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/UI/Core/UiExtension.cpp
 )
 target_compile_definitions(rml_stacking_order_tests PRIVATE
     MU_CLIENT_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src/source"
+)
+
+mu_add_test(
+    NAME ui_extension_tests
+    SOURCES
+        test_ui_extension.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/UI/Core/UiExtension.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/UI/RmlBridge/RmlStackingOrder.cpp
 )
 
 mu_add_test(
@@ -444,3 +460,21 @@ mu_add_test(
         ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
     LINK_LIBS MuClient
 )
+
+# An event category of the cash shop starts on its first page (#1089).
+mu_add_test(
+    NAME shop_event_category_page_tests
+    SOURCES
+        test_shop_event_category_page.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS MuClient
+)
+# The inventory's drop preview decides like its release (#1158).
+mu_add_test(
+    NAME inventory_drop_rules_tests
+    SOURCES
+        test_inventory_drop_rules.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS MuClient
+)
+target_compile_definitions(inventory_drop_rules_tests PRIVATE MU_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/src/bin/Data")
