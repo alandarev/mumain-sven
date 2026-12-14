@@ -7,9 +7,12 @@
 #include "Data/GameData/BuffData/BuffDatabase.h"
 #include "Data/GameData/BuffData/BuffsJson.h"
 #include "Data/GameData/SkillData/MasterSkillsJson.h"
+#include "GameLogic/Buffs/BuffShownBonuses.h"
 #include "GameLogic/Buffs/PartyBuffs.h"
+#include "GameLogic/Buffs/w_Buff.h"
 #include "GameLogic/Buffs/w_BuffScriptLoader.h"
 #include "BuffTableScope.h"
+#include "HeroScope.h"
 #include "TestFiles.h"
 
 #include <algorithm>
@@ -837,6 +840,62 @@ TEST_CASE(
     CHECK_FALSE(IsOpenMuIdText("33F53519-16F3-44C2-9D36-432C36329C7"));
     CHECK_FALSE(IsOpenMuIdText("33F53519+16F3-44C2-9D36-432C36329C78"));
     CHECK_FALSE(IsOpenMuIdText("33F53519-16F3-44C2-9D36-432C36329CXY"));
+}
+
+// The Elf Soldier's buff (3) grows with the hero's level, also above level 180, where the old check in the character
+// window stopped; she gives it up to level 220. Its defense is OpenMU's final defense, which is worth twice as much on
+// the defense the window shows (#1115).
+TEST_CASE("Buffs: the Elf Soldier's buff raises the shown damage and defense with the hero's level [data][buffs]")
+{
+    const std::filesystem::path file = std::filesystem::path(MU_TEST_DATA_DIR) / "Buffs" / "Buffs.json";
+    const Data::Buffs::BuffsLoadResult loaded = Data::Buffs::LoadBuffsFile(file);
+    REQUIRE(loaded.issues.empty());
+    const BuffTableScope table(loaded.buffs, "en");
+    HeroScope hero;
+
+    Buff active;
+    active.RegisterBuff(eBuff_HelpNpc);
+    struct Expected
+    {
+        WORD level;
+        int damage;
+        int defense;
+    };
+    for (const Expected& expected :
+         {Expected{1, 45, 100}, Expected{180, 105, 172}, Expected{200, 111, 180}, Expected{220, 118, 188}})
+    {
+        CAPTURE(expected.level);
+        hero.Hero().Level = expected.level;
+        const GameLogic::Buffs::ShownBuffBonuses bonuses = GameLogic::Buffs::GetShownBuffBonuses(active);
+        CHECK(bonuses.damage == expected.damage);
+        CHECK(bonuses.defense == expected.defense);
+    }
+
+    // The window reads the hero's own buffs; without the buff they add nothing.
+    hero.Hero().Level = 200;
+    CHECK(GameLogic::Buffs::GetHeroShownBuffBonuses().damage == 0);
+    hero.HeroCharacter().Object.m_BuffMap.RegisterBuff(eBuff_HelpNpc);
+    CHECK(GameLogic::Buffs::GetHeroShownBuffBonuses().damage == 111);
+    CHECK(GameLogic::Buffs::GetHeroShownBuffBonuses().defense == 180);
+}
+
+// The buff's damage is flat (OpenMU's GreaterDamageBonus comes after the damage type's formula), so a curse book's
+// bracket, a percentage of the maximum, doesn't scale it (#1115).
+TEST_CASE("Buffs: a book's bracket doesn't scale the Elf Soldier's damage [data][buffs]")
+{
+    GameLogic::Buffs::ShownBuffBonuses bonuses;
+    bonuses.damage = 111;
+
+    const GameLogic::Buffs::ShownDamageLine withBook = GameLogic::Buffs::AddShownDamageBonus(100, 200, 0.6f, bonuses);
+    CHECK(withBook.min == 211);
+    CHECK(withBook.max == 311);
+    CHECK(withBook.bracket == 120);
+
+    const GameLogic::Buffs::ShownDamageLine withoutBuff =
+        GameLogic::Buffs::AddShownDamageBonus(100, 200, 0.6f, GameLogic::Buffs::ShownBuffBonuses{});
+    CHECK(withoutBuff.min == 100);
+    CHECK(withoutBuff.max == 200);
+    CHECK(withoutBuff.bracket == 120);
 }
 
 TEST_CASE("Buffs: every version of Increase Health and Increase Block is found by its family [data][buffs]")

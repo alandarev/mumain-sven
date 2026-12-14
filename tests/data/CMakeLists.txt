@@ -45,11 +45,13 @@ target_compile_definitions(light_mood_data_tests PRIVATE
 )
 
 # The buffs (Data/Buffs/Buffs.json, buffs design): reader, writer, checks, the
-# table and the game's buff info.
+# table and the game's buff info. The character window's buff bonuses read the
+# hero, which needs the client globals of Winmain.cpp.
 mu_add_test(
     NAME buff_data_tests
     SOURCES
         test_buffs.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
     LINK_LIBS
         MuClient
 )
@@ -275,6 +277,21 @@ target_compile_definitions(test_item_database_files PRIVATE
     MU_TEST_CHAIN_TEXTS_BEFORE="${CMAKE_CURRENT_SOURCE_DIR}/item_chain_texts_before.json"
 )
 
+# The chaos-mix recipes (Data/Mix/MixRecipes.json): the reader, and the shipped file against legacy/mix.bmd, the file
+# it was converted from. ClientDataScope pulls in client globals defined in Winmain.cpp.
+mu_add_test(
+    NAME mix_recipe_data_tests
+    SOURCES
+        test_mix_recipes.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS
+        MuClient
+)
+target_compile_definitions(mix_recipe_data_tests PRIVATE
+    MU_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/src/bin/Data"
+    MU_TEST_MIX_BMD="${CMAKE_CURRENT_SOURCE_DIR}/legacy/mix.bmd"
+)
+
 # The skill table (Data/Skills/Skills.json) and the master skill tree (Data/Skills/MasterSkillTree.json,
 # MasterSkillTooltips.json): their readers and writers, and the table as the game loads it against a baseline of
 # every row.
@@ -421,7 +438,7 @@ target_compile_definitions(render_style_tests PRIVATE
 # Each case of the data tests once more, with the shipped client data read from a storage of the test's own and the
 # working directory elsewhere (ClientDataScope), so a loader that goes around the content layer (Core/Content) fails
 # here. The extra argument keeps this discovery's files apart from the first one's.
-foreach(data_test IN ITEMS monster_data_tests skill_data_tests test_item_database_files)
+foreach(data_test IN ITEMS mix_recipe_data_tests monster_data_tests skill_data_tests test_item_database_files)
     doctest_discover_tests(${data_test}
         TEST_PREFIX "content storage: "
         EXTRA_ARGS --no-version=true
